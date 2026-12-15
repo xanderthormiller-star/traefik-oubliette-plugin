@@ -1,0 +1,36 @@
+# SiSu Oubliette Architecture — Traefik v3 Live Integration Configuration
+# Copyright (c) 2026 SiSu (MIT License)
+
+http:
+  routers:
+    oubliette-live-router:
+      rule: "PathPrefix(`/`)"
+      entryPoints:
+        - web
+      middlewares:
+        - oubliette-shunt
+      service: mock-origin-svc
+
+  middlewares:
+    oubliette-shunt:
+      plugin:
+        oubliette:
+          passThroughPaths:
+            - "/health"
+            - "/ready"
+            - "/.well-known"
+            - "/auth/refresh"
+            - "/login"
+          lurePaths:
+            - "/api/v1/export/records"
+            - "/api/v1/internal/keys"
+            - "/api/v1/admin/ledger"
+          auth401OnExpired: true
+          sandboxURL: "https://sandbox.getoubliette.com"
+          sandboxTimeoutMs: 8000
+
+  services:
+    mock-origin-svc:
+      loadBalancer:
+        servers:
+          - url: "http://mock_origin:80"

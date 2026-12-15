@@ -1,0 +1,140 @@
+# Traefik Oubliette Edge Shunt Plugin
+
+A Traefik v3 HTTP middleware plugin implementing **SiSu Oubliette** Layer-0 / Layer-1 edge authentication and silent tar-pit shunting. Approved Bearer requests pass through to your upstream origin with `X-Oubliette-Layer: Layer-0-Production` (stripped on egress), while unauthenticated or rogue requests receive a normal `200 OK` and are silently routed to `https://sandbox.getoubliette.com`.
+
+## Features
+
+- **Constant-Time Multi-Token Auth**: Validates `Authorization: Bearer <token>` against `authorizedTokens`, `authorizedToken`, `expectedToken`, or `AUTHORIZED_TOKENS` / `OUBLIETTE_BEARER_TOKEN` using SHA-256 digests and `crypto/subtle.ConstantTimeCompare`.
+- **Anti-Spoofing Header Sanitisation**: Strips incoming `X-Oubliette-*` headers before auth and strips outgoing `X-Oubliette-*` headers on every response. Requests carrying spoofed `X-Oubliette-*` headers are always shunted with `200 OK`.
+- **Legitimate-User 401 Refresh Support**: Segment-aware `passThroughPaths` (`/health`, `/ready`, `/.well-known`, `/auth/refresh`, `/login`) bypass auth cleanly; expired or malformed tokens on non-lure paths return `401 Unauthorized` with RFC 6750 `WWW-Authenticate` when `auth401OnExpired: true`.
+- **Fail-Closed Decoy Fallback**: Proxies shunted traffic to `https://sandbox.getoubliette.com` with `X-SiSu-Tenant-Key`, falling back to route-shaped decoys (`/dashboard`, `/telemetry`, or paginated JSON with HMAC `?cursor=` tokens) if the sandbox is unreachable or returns non-`200`.
+
+## Static Traefik Configuration
+
+Register the plugin in your Traefik static configuration (`traefik.yml`):
+
+```yaml
+experimental:
+  plugins:
+    oubliette:
+      moduleName: github.com/xanderthormiller-star/traefik-oubliette-plugin
+      version: v0.1.0
+```
+
+## Docker Compose (Dynamic Config)
+
+Mount `traefik-live.yml` (or your dynamic config file) into Traefik:
+
+```yaml
+# docker-compose.yml
+services:
+  traefik:
+    image: traefik:v3.2
+    command:
+      - "--providers.file.filename=/etc/traefik/dynamic.yml"
+      - "--entrypoints.web.address=:80"
+      - "--experimental.plugins.oubliette.moduleName=github.com/xanderthormiller-star/traefik-oubliette-plugin"
+      - "--experimental.plugins.oubliette.version=v0.1.0"
+    ports:
+      - "80:80"
+    volumes:
+      - ./dynamic.yml:/etc/traefik/dynamic.yml:ro
+    environment:
+      - OUBLIETTE_BEARER_TOKEN=${OUBLIETTE_BEARER_TOKEN}
+      - SISU_TENANT_KEY=${SISU_TENANT_KEY}
+```
+
+```yaml
+# dynamic.yml
+http:
+  routers:
+    api-router:
+      rule: "PathPrefix(`/`)"
+      entryPoints:
+        - web
+      middlewares:
+        - oubliette-shunt
+      service: app-backend
+
+  middlewares:
+    oubliette-shunt:
+      plugin:
+        oubliette:
+          authorizedTokens:
+            - "${OUBLIETTE_BEARER_TOKEN}"
+          passThroughPaths:
+            - "/health"
+            - "/ready"
+            - "/.well-known"
+            - "/auth/refresh"
+            - "/login"
+          lurePaths:
+            - "/api/v1/export/records"
+            - "/api/v1/internal/keys"
+            - "/api/v1/admin/ledger"
+          auth401OnExpired: true
+          tenantKey: "${SISU_TENANT_KEY}"
+          sandboxURL: "https://sandbox.getoubliette.com"
+          sandboxTimeoutMs: 4500
+
+  services:
+    app-backend:
+      loadBalancer:
+        servers:
+          - url: "http://app:8080"
+```
+
+## Kubernetes (`Middleware` CRD)
+
+```yaml
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: oubliette-shunt
+  namespace: default
+spec:
+  plugin:
+    oubliette:
+      authorizedTokens:
+        - "replace-with-your-bearer-token"
+      passThroughPaths:
+        - "/health"
+        - "/ready"
+        - "/.well-known"
+        - "/auth/refresh"
+        - "/login"
+      lurePaths:
+        - "/api/v1/export/records"
+        - "/api/v1/internal/keys"
+        - "/api/v1/admin/ledger"
+      auth401OnExpired: true
+      tenantKey: "replace-with-your-tenant-key"
+      sandboxURL: "https://sandbox.getoubliette.com"
+      sandboxTimeoutMs: 4500
+```
+
+## Configuration Reference
+
+| Field | Env Fallback | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `authorizedTokens` | `AUTHORIZED_TOKENS` (comma-separated) | `[]` | Active Layer-0 Bearer secrets (supports key rotation) |
+| `authorizedToken` | — | `""` | Single-token alias merged into `authorizedTokens` |
+| `expectedToken` | `OUBLIETTE_BEARER_TOKEN` | `""` | Single-token fallback merged into `authorizedTokens` |
+| `passThroughPaths` | `PASS_THROUGH_PATHS` (comma-separated) | `["/health", "/ready", "/.well-known", "/auth/refresh", "/login"]` | Segment-aware paths bypassing auth after header sanitisation |
+| `exemptPaths` | — | `[]` | Alias merged into `passThroughPaths` |
+| `lurePaths` | `LURE_PATHS` (comma-separated) | `["/api/v1/export/records", "/api/v1/internal/keys", "/api/v1/admin/ledger"]` | Trap paths that always shunt with `200 OK` |
+| `auth401Paths` | `AUTH_401_PATHS` (comma-separated) | `[]` | Non-lure paths returning `401` even when `Authorization` is missing |
+| `auth401OnExpired` | — | `true` | Return `401 Unauthorized` on expired/malformed tokens on non-lure paths |
+| `tenantKey` | `SISU_TENANT_KEY`, `OUBLIETTE_TENANT_KEY`, `TENANT_KEY` | `""` | Tenant key sent to the sandbox as `X-SiSu-Tenant-Key` |
+| `cursorSecret` | `OUBLIETTE_CURSOR_SECRET` | `tenantKey` (or internal default) | HMAC-SHA256 signing key for `?cursor=` pagination tokens |
+| `sandboxURL` | `SANDBOX_URL` | `"https://sandbox.getoubliette.com"` | Centralised Layer-1 sandbox URL |
+| `sandboxTimeoutMs` | — | `4500` | Upstream sandbox timeout in milliseconds |
+
+## Testing
+
+```bash
+go test -race -v ./...
+```
+
+## Support & Contact
+For any comments, suggestions or help, please email xanderthor@sisuworldwide.com

@@ -1,0 +1,24 @@
+displayName: SiSu Oubliette Edge Shunt
+type: middleware
+import: github.com/xanderthormiller-star/traefik-oubliette-plugin
+basePkg: traefik_oubliette_plugin
+summary: SiSu Oubliette Layer-0 / Layer-1 defensive shunt middleware with constant-time SHA-256 multi-token auth, legitimate-user 401 refresh handling, opaque HMAC cursor pagination, and polymorphic route-shaped decoy fallback.
+testData:
+  authorizedTokens:
+    - test-bearer-token
+    - test-bearer-token-rotated
+  passThroughPaths:
+    - /health
+    - /ready
+    - /.well-known
+    - /auth/refresh
+    - /login
+  lurePaths:
+    - /api/v1/export/records
+    - /api/v1/internal/keys
+    - /api/v1/admin/ledger
+  auth401OnExpired: true
+  tenantKey: test-tenant-key
+  cursorSecret: test-cursor-secret
+  sandboxURL: https://sandbox.getoubliette.com
+  sandboxTimeoutMs: 4500

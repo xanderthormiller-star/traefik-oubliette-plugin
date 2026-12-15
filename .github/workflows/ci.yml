@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run tests with race detector
+        run: go test -race -v ./...
+
+      - name: Validate .traefik.yml manifest
+        run: |
+          python3 - <<'EOF'
+          import yaml, sys
+
+          with open(".traefik.yml", "r", encoding="utf-8") as f:
+              manifest = yaml.safe_load(f)
+
+          required = ["displayName", "type", "import", "summary", "testData"]
+          missing = [k for k in required if not manifest.get(k)]
+          if missing:
+              print(f"Missing required .traefik.yml keys: {missing}", file=sys.stderr)
+              sys.exit(1)
+
+          if manifest["type"] != "middleware":
+              print(f"Expected type=middleware, got {manifest['type']!r}", file=sys.stderr)
+              sys.exit(1)
+
+          expected_import = "github.com/xanderthormiller-star/traefik-oubliette-plugin"
+          if manifest["import"] != expected_import:
+              print(f"Expected import={expected_import!r}, got {manifest['import']!r}", file=sys.stderr)
+              sys.exit(1)
+
+          if not isinstance(manifest["testData"], dict):
+              print("testData must be a mapping", file=sys.stderr)
+              sys.exit(1)
+
+          print(".traefik.yml validation passed")
+          EOF
