@@ -49,6 +49,8 @@ const (
 	defaultTenantKey           = ""
 	defaultCursorSecret        = "northstar-cursor-hmac-v1"
 	tenantKeyHeader            = "X-SiSu-Tenant-Key"
+	pluginHeader               = "X-SiSu-Plugin"
+	pluginHeaderValue          = "traefik-plugin"
 	defaultSandboxTimeoutMs    = 4500
 	productionLayerHeader      = "Layer-0-Production"
 	cursorVersionPrefix        = "v2"
@@ -1308,6 +1310,7 @@ func (o *OublietteShunt) shunt(rw http.ResponseWriter, req *http.Request, reason
 	} else {
 		req.Header.Del(tenantKeyHeader)
 	}
+	req.Header.Set(pluginHeader, pluginHeaderValue)
 	req.Header.Set("X-Oubliette-Shunt-Reason", reason)
 
 	if o.proxy == nil {

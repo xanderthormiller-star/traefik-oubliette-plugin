@@ -130,6 +130,22 @@ spec:
 | `sandboxURL` | `SANDBOX_URL` | `"https://sandbox.getoubliette.com"` | Centralised Layer-1 sandbox URL |
 | `sandboxTimeoutMs` | — | `4500` | Upstream sandbox timeout in milliseconds |
 
+## How to View Your Live GUI Dashboard
+
+1. **Hosted Sandbox Dashboard**: Open your tenant-scoped live GUI in a browser at:
+   ```text
+   https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_KEY>
+   ```
+   Make sure `tenantKey` (or `SISU_TENANT_KEY`) is configured so shunted requests forward `X-SiSu-Tenant-Key` and `X-SiSu-Plugin: traefik-plugin` to the sandbox.
+2. **Raw Telemetry JSON Polling**: Query the `/telemetry` endpoint directly (with your `X-SiSu-Tenant-Key` header or `?tenant=<YOUR_SISU_TENANT_KEY>`) to inspect live metrics and JSON telemetry feeds:
+   ```bash
+   curl -s -H "X-SiSu-Tenant-Key: <YOUR_SISU_TENANT_KEY>" https://sandbox.getoubliette.com/telemetry
+   ```
+3. **Local Development Dashboard**: When running the local Oubliette sandbox or edge gateway locally on port `8000`, open:
+   ```text
+   http://localhost:8000/dashboard
+   ```
+
 ## Testing
 
 ```bash

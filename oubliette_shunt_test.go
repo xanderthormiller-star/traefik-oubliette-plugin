@@ -566,11 +566,13 @@ func TestMissingAndInvalidAuthorizationSilentlyShuntToSandbox(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var sandboxGotTenant string
+			var sandboxGotPlugin string
 			var sandboxGotReason string
 			var sandboxGotLayer string
 
 			sandbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				sandboxGotTenant = r.Header.Get("X-SiSu-Tenant-Key")
+				sandboxGotPlugin = r.Header.Get("X-SiSu-Plugin")
 				sandboxGotReason = r.Header.Get("X-Oubliette-Shunt-Reason")
 				sandboxGotLayer = r.Header.Get("X-Oubliette-Layer")
 				w.Header().Set("Content-Type", "application/json")
@@ -617,6 +619,9 @@ func TestMissingAndInvalidAuthorizationSilentlyShuntToSandbox(t *testing.T) {
 			if sandboxGotTenant != "test-tenant-key" {
 				t.Fatalf("expected X-SiSu-Tenant-Key=test-tenant-key, got %q", sandboxGotTenant)
 			}
+			if sandboxGotPlugin != "traefik-plugin" {
+				t.Fatalf("expected X-SiSu-Plugin=traefik-plugin, got %q", sandboxGotPlugin)
+			}
 			if sandboxGotReason != tc.expectedReason {
 				t.Fatalf("expected X-Oubliette-Shunt-Reason=%q, got %q", tc.expectedReason, sandboxGotReason)
 			}
@@ -645,12 +650,14 @@ func TestHeaderSpoofingIsStrippedAndShunted(t *testing.T) {
 			var sandboxGotCustomSpoof string
 			var sandboxGotReason string
 			var sandboxGotTenant string
+			var sandboxGotPlugin string
 
 			sandbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				sandboxGotLayer = r.Header.Get("X-Oubliette-Layer")
 				sandboxGotCustomSpoof = r.Header.Get("X-Oubliette-Admin")
 				sandboxGotReason = r.Header.Get("X-Oubliette-Shunt-Reason")
 				sandboxGotTenant = r.Header.Get("X-SiSu-Tenant-Key")
+				sandboxGotPlugin = r.Header.Get("X-SiSu-Plugin")
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-Oubliette-Layer", "Layer-3-KillZone")
 				w.Header().Set("X-Oubliette-Trap", "active")
@@ -701,6 +708,9 @@ func TestHeaderSpoofingIsStrippedAndShunted(t *testing.T) {
 			}
 			if sandboxGotTenant != "test-tenant-key" {
 				t.Fatalf("expected X-SiSu-Tenant-Key=test-tenant-key, got %q", sandboxGotTenant)
+			}
+			if sandboxGotPlugin != "traefik-plugin" {
+				t.Fatalf("expected X-SiSu-Plugin=traefik-plugin, got %q", sandboxGotPlugin)
 			}
 		})
 	}
