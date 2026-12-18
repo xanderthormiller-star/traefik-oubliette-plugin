@@ -1,6 +1,6 @@
 # Traefik Oubliette Edge Shunt Plugin
 
-A Traefik v3 HTTP middleware plugin implementing **SiSu Oubliette** Layer-0 / Layer-1 edge authentication and silent tar-pit shunting. Approved Bearer requests pass through to your upstream origin with `X-Oubliette-Layer: Layer-0-Production` (stripped on egress), while unauthenticated or rogue requests receive a normal `200 OK` and are silently routed to `https://sandbox.getoubliette.com`.
+A Traefik v3 HTTP middleware plugin implementing **Oubliette** Layer-0 / Layer-1 edge authentication and silent tar-pit shunting. Approved Bearer requests pass through to your upstream origin with `X-Oubliette-Layer: Layer-0-Production` (stripped on egress), while unauthenticated or rogue requests receive a normal `200 OK` and are silently routed to `https://sandbox.getoubliette.com`.
 
 ## Features
 
