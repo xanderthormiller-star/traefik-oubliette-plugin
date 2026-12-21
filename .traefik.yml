@@ -2,11 +2,14 @@ displayName: SiSu Oubliette Edge Shunt
 type: middleware
 import: github.com/xanderthormiller-star/traefik-oubliette-plugin
 basePkg: traefik_oubliette_plugin
-summary: SiSu Oubliette v1.6.0 Traefik v3 edge shunt middleware with schema-profiled edge-local decoys (generic-api, catalog, ledger, metrics-series), HMAC-signed synthetic provenance IDs (acct_ref / trace_code) with VerifyCanary, constant-time SHA-256 auth, Architecture 1 Cloudflare Access isolation, and PII-scrubbed signed telemetry.
+summary: SiSu Oubliette v1.7.0 Traefik v3 edge shunt middleware with neutral host-derived branding, route-differentiated decoys (/api/v1/records, /api/v1/export/records, /dashboard, /telemetry), compact base64url HMAC cursors, non-repeating provenance canaries with VerifyCanary, constant-time SHA-256 auth, Architecture 1 Cloudflare Access isolation, and PII-scrubbed signed telemetry.
 testData:
   oublietteMode: api-closed
   decoyExecution: edge-local
   schemaProfile: "generic-api"
+  telemetryDecoyStyle: "status-summary"
+  decoyAPIVersion: "2026-04-01"
+  latencyJitterMs: "0"
   canaryEnabled: true
   edgeMaxShuntRPS: 100
   authorizedTokens:

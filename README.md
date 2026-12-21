@@ -1,6 +1,16 @@
-# Traefik Oubliette Edge Shunt Plugin (`v1.6.0`)
+# Traefik Oubliette Edge Shunt Plugin (`v1.7.0`)
 
 A Yaegi-compatible Traefik v3 HTTP middleware plugin implementing **Oubliette** Layer-0 / Layer-1 edge authentication and silent tar-pit shunting (stdlib-only, zero `unsafe` or `syscall`). Approved agents pass through to your upstream origin with `X-Oubliette-Layer: Layer-0-Production` (stripped on egress), while unauthenticated or rogue agents receive an ordinary `200 OK` and are diverted to a tar pit they cannot escape.
+
+## What's New in v1.7.0
+
+- **Realism & Neutral Branding (`BrandName`, `DECOY_BRAND_NAME`)**: Removed all hardcoded brand names from `/dashboard`, `/telemetry`, `/lure`, HTML titles, and JSON metadata. When `brandName` is unset, Oubliette derives a neutral brand from the `Host` header (fallback `"API Workspace"`).
+- **Route-Differentiated Decoys**:
+  - `/api/v1/records`: Paginated list envelope (`object: "list"`, `data[]`, `has_more`, `next_cursor`, `limit`, `request_timestamp`), realistic base62 IDs (`rec_...`), non-round amounts, and monotonically descending ISO-8601 UTC timestamps across pages.
+  - `/api/v1/export/records`: Distinct async export job manifest (`id: "exp_..."`, `object: "export_job"`, `format: "jsonl"`, `status: "completed"`, `row_count`, `byte_size`, `checksum_sha256`, `download_url`), plus batch-chunk records on `?part=` / `?cursor=`.
+  - `/dashboard`: Minimal SSO sign-in HTML with deterministic `csrf_token`, `"Continue with SSO"`, `X-Frame-Options: DENY`, `Content-Security-Policy`, and `Referrer-Policy`.
+  - `/telemetry`: Configurable via `telemetryDecoyStyle` (`TELEMETRY_DECOY_STYLE`, default `"status-summary"`, plus `"auth-shell"` and `"metrics-stub"`).
+- **Production-Grade Headers & Compact Cursors**: Emits `X-Request-Id`, repeat-stable `ETag`, `Last-Modified`, `Vary: Accept-Encoding, Authorization`, `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, max-age=15` (`no-store` on `/dashboard`, `/auth*`, and export downloads), and `X-Api-Version` (`decoyAPIVersion` / `DECOY_API_VERSION`, default `"2026-04-01"`), with optional `latencyJitterMs` (`DECOY_LATENCY_JITTER_MS`, default `"0"`). Uses compact `base64url` `?cursor=` tokens (`{"p", "t", "s"}`) and deterministic `(tenant_id, route_key, cursor_page, daily_bucket)` seeding with non-repeating provenance canaries (`reference_id`, `external_ref`, `trace_code`).
 
 ## What's New in v1.6.0
 
@@ -35,7 +45,7 @@ experimental:
   plugins:
     oubliette:
       moduleName: github.com/xanderthormiller-star/traefik-oubliette-plugin
-      version: v1.6.0
+      version: v1.7.0
 ```
 
 ## Docker Compose (Dynamic Config)
@@ -49,7 +59,7 @@ services:
       - "--providers.file.filename=/etc/traefik/dynamic.yml"
       - "--entrypoints.web.address=:80"
       - "--experimental.plugins.oubliette.moduleName=github.com/xanderthormiller-star/traefik-oubliette-plugin"
-      - "--experimental.plugins.oubliette.version=v1.6.0"
+      - "--experimental.plugins.oubliette.version=v1.7.0"
     ports:
       - "80:80"
     volumes:
@@ -141,6 +151,10 @@ Cloudflare **AI Labyrinth** is an HTML link-graph honeypot designed to trap web 
 | `auth401OnExpired` | — | `true` | Return `401 Unauthorized` on expired/malformed tokens on non-lure paths |
 | `decoyExecution` | `DECOY_EXECUTION` | `"edge-local"` | `"edge-local"` (O(1) local decoys) or `"remote"` (`SANDBOX_URL` proxy) |
 | `schemaProfile` | `OUBLIETTE_SCHEMA_PROFILE` | `"generic-api"` | `"generic-api"`, `"catalog"`, `"ledger"`, or `"metrics-series"` |
+| `brandName` | `DECOY_BRAND_NAME` | Derived from `Host` (fallback `"API Workspace"`) | Neutral workspace brand used in `/dashboard`, `/telemetry`, and `/lure` |
+| `telemetryDecoyStyle` | `TELEMETRY_DECOY_STYLE` | `"status-summary"` | `"status-summary"`, `"auth-shell"`, or `"metrics-stub"` |
+| `decoyAPIVersion` | `DECOY_API_VERSION` | `"2026-04-01"` | API version string returned in JSON decoys and `X-Api-Version` |
+| `latencyJitterMs` | `DECOY_LATENCY_JITTER_MS` | `"0"` | Optional bounded jitter (ms) applied before decoy responses |
 | `canaryEnabled` | `OUBLIETTE_CANARY_ENABLED` | `true` | Embed one HMAC-signed synthetic provenance ID (`acct_ref` / `trace_code`) per decoy |
 | `canarySecret` | `OUBLIETTE_CANARY_SECRET` | `OUBLIETTE_CURSOR_SECRET` | Signing secret for provenance IDs (domain-separated with `"oubliette-canary-v1:"`) |
 | `edgeMaxShuntRPS` | `EDGE_MAX_SHUNT_RPS` | `100` | Token-bucket rate limit (requests/sec) for shunted traffic |

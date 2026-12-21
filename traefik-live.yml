@@ -25,6 +25,7 @@ http:
             - "/api/v1/export/records"
             - "/api/v1/internal/keys"
             - "/api/v1/admin/ledger"
+          oublietteMode: "api-closed"
           auth401OnExpired: true
           sandboxURL: "https://sandbox.getoubliette.com"
           sandboxTimeoutMs: 8000

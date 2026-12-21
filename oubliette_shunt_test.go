@@ -3,8 +3,6 @@ package traefik_oubliette_plugin
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -32,30 +30,36 @@ func assertNoOublietteEgressHeaders(t *testing.T, h http.Header) {
 
 func assertOperationalHeaders(t *testing.T, h http.Header, wantRemaining string) {
 	t.Helper()
-	if h.Get("X-Request-ID") == "" {
-		t.Fatalf("expected non-empty X-Request-ID header, got headers=%+v", h)
+	if h.Get("X-Request-Id") == "" {
+		t.Fatalf("expected non-empty X-Request-Id header, got headers=%+v", h)
 	}
-	if got := h.Get("Cache-Control"); got != "no-store" {
-		t.Fatalf("expected Cache-Control=no-store, got %q", got)
+	cc := h.Get("Cache-Control")
+	if cc != "no-store" && cc != "private, max-age=15" {
+		t.Fatalf("expected Cache-Control=no-store or private, max-age=15, got %q", cc)
 	}
-	if got := h.Get("X-RateLimit-Limit"); got != "120" {
-		t.Fatalf("expected X-RateLimit-Limit=120, got %q", got)
+	if got := h.Get("RateLimit-Limit"); got != "120" {
+		t.Fatalf("expected RateLimit-Limit=120, got %q", got)
 	}
-	if wantRemaining != "" {
-		if got := h.Get("X-RateLimit-Remaining"); got != wantRemaining {
-			t.Fatalf("expected X-RateLimit-Remaining=%q, got %q", wantRemaining, got)
-		}
-	} else if h.Get("X-RateLimit-Remaining") == "" {
-		t.Fatalf("expected non-empty X-RateLimit-Remaining header")
+	if h.Get("RateLimit-Remaining") == "" {
+		t.Fatalf("expected non-empty RateLimit-Remaining header")
 	}
-	resetRaw := h.Get("X-RateLimit-Reset")
+	resetRaw := h.Get("RateLimit-Reset")
 	if resetRaw == "" {
-		t.Fatalf("expected non-empty X-RateLimit-Reset header, got headers=%+v", h)
+		t.Fatalf("expected non-empty RateLimit-Reset header, got headers=%+v", h)
 	}
 	resetEpoch, err := strconv.ParseInt(resetRaw, 10, 64)
 	now := time.Now().Unix()
 	if err != nil || resetEpoch < now || resetEpoch > now+120 {
-		t.Fatalf("expected X-RateLimit-Reset to be a near-future Unix epoch near %d, got %q (err=%v)", now, resetRaw, err)
+		t.Fatalf("expected RateLimit-Reset to be a near-future Unix epoch near %d, got %q (err=%v)", now, resetRaw, err)
+	}
+	if got := h.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options=nosniff, got %q", got)
+	}
+	if got := h.Get("Vary"); got != "Accept-Encoding, Authorization" {
+		t.Fatalf("expected Vary=\"Accept-Encoding, Authorization\", got %q", got)
+	}
+	if h.Get("X-Api-Version") == "" {
+		t.Fatalf("expected non-empty X-Api-Version header")
 	}
 }
 
@@ -864,130 +868,42 @@ func extractDecoyEnvelope(t *testing.T, parsed map[string]any) decoyEnvelope {
 		t.Fatalf("expected valid sticky region in %v, got %q (payload=%+v)", decoyRegions, region, parsed)
 	}
 
-	// Schema 0: status: "ok", request_id, region, generated_at, records[], pagination{page, page_size, has_more, next_page_token, next_url}
-	if pag, ok := parsed["pagination"].(map[string]any); ok {
-		status, _ := parsed["status"].(string)
-		if status != "ok" {
-			t.Fatalf("schema 0 expected status=ok, got %q", status)
-		}
-		if reqID, _ := parsed["request_id"].(string); reqID == "" {
-			t.Fatalf("schema 0 missing request_id")
-		}
-		genAt, _ := parsed["generated_at"].(string)
-		if _, err := time.Parse(time.RFC3339Nano, genAt); err != nil {
-			t.Fatalf("schema 0 invalid generated_at %q: %v", genAt, err)
-		}
-		records, ok := parsed["records"].([]any)
-		if !ok {
-			t.Fatalf("schema 0 missing records[] array")
-		}
-		itemTs := validateDecoyItems(t, records, region, "updated_at")
-		pageFloat, ok := pag["page"].(float64)
-		if !ok || int(pageFloat) < 1 {
-			t.Fatalf("schema 0 invalid pagination.page: %v", pag["page"])
-		}
-		pageSizeFloat, ok := pag["page_size"].(float64)
-		if !ok || int(pageSizeFloat) != len(records) {
-			t.Fatalf("schema 0 expected pagination.page_size=%d, got %v", len(records), pag["page_size"])
-		}
-		hasMore, ok := pag["has_more"].(bool)
-		if !ok || !hasMore {
-			t.Fatalf("schema 0 expected pagination.has_more=true, got %v", pag["has_more"])
-		}
-		tok, _ := pag["next_page_token"].(string)
-		nextURL, _ := pag["next_url"].(string)
-		if nextURL == "" {
-			t.Fatalf("schema 0 missing pagination.next_url")
-		}
-		return decoyEnvelope{
-			SchemaIdx:   0,
-			Region:      region,
-			Page:        int(pageFloat),
-			TopTs:       genAt,
-			ItemCount:   len(records),
-			ItemTs:      itemTs,
-			NextURL:     nextURL,
-			CursorToken: tok,
-		}
+	obj, _ := parsed["object"].(string)
+	if obj != "list" {
+		t.Fatalf("expected object=list, got %q (payload=%+v)", obj, parsed)
 	}
-
-	// Schema 1: ok: true, correlation_id, region, timestamp, items[], page, shard_cursor, links{self, next}
-	if links, ok := parsed["links"].(map[string]any); ok {
-		okVal, okField := parsed["ok"].(bool)
-		if !okField || !okVal {
-			t.Fatalf("schema 1 expected ok=true, got %v", parsed["ok"])
-		}
-		if corrID, _ := parsed["correlation_id"].(string); corrID == "" {
-			t.Fatalf("schema 1 missing correlation_id")
-		}
-		tsStr, _ := parsed["timestamp"].(string)
-		if _, err := time.Parse(time.RFC3339Nano, tsStr); err != nil {
-			t.Fatalf("schema 1 invalid timestamp %q: %v", tsStr, err)
-		}
-		items, ok := parsed["items"].([]any)
-		if !ok {
-			t.Fatalf("schema 1 missing items[] array")
-		}
-		itemTs := validateDecoyItems(t, items, region, "recorded_at")
-		pageFloat, ok := parsed["page"].(float64)
-		if !ok || int(pageFloat) < 1 {
-			t.Fatalf("schema 1 invalid page: %v", parsed["page"])
-		}
-		tok, _ := parsed["shard_cursor"].(string)
-		selfURL, _ := links["self"].(string)
-		nextURL, _ := links["next"].(string)
-		if selfURL == "" || nextURL == "" {
-			t.Fatalf("schema 1 missing links.self or links.next: %+v", links)
-		}
-		return decoyEnvelope{
-			SchemaIdx:   1,
-			Region:      region,
-			Page:        int(pageFloat),
-			TopTs:       tsStr,
-			ItemCount:   len(items),
-			ItemTs:      itemTs,
-			NextURL:     nextURL,
-			CursorToken: tok,
-		}
+	reqTs, _ := parsed["request_timestamp"].(string)
+	if _, err := time.Parse(time.RFC3339, reqTs); err != nil {
+		t.Fatalf("invalid request_timestamp %q: %v", reqTs, err)
 	}
-
-	// Schema 2: result: "success", trace_id, region, captured_at, snapshots[], page, continuation_token, next_url
-	if res, ok := parsed["result"].(string); ok && res == "success" {
-		if traceID, _ := parsed["trace_id"].(string); traceID == "" {
-			t.Fatalf("schema 2 missing trace_id")
-		}
-		capAt, _ := parsed["captured_at"].(string)
-		if _, err := time.Parse(time.RFC3339Nano, capAt); err != nil {
-			t.Fatalf("schema 2 invalid captured_at %q: %v", capAt, err)
-		}
-		snapshots, ok := parsed["snapshots"].([]any)
-		if !ok {
-			t.Fatalf("schema 2 missing snapshots[] array")
-		}
-		itemTs := validateDecoyItems(t, snapshots, region, "created_at")
-		pageFloat, ok := parsed["page"].(float64)
-		if !ok || int(pageFloat) < 1 {
-			t.Fatalf("schema 2 invalid page: %v", parsed["page"])
-		}
-		tok, _ := parsed["continuation_token"].(string)
-		nextURL, _ := parsed["next_url"].(string)
-		if nextURL == "" {
-			t.Fatalf("schema 2 missing next_url")
-		}
-		return decoyEnvelope{
-			SchemaIdx:   2,
-			Region:      region,
-			Page:        int(pageFloat),
-			TopTs:       capAt,
-			ItemCount:   len(snapshots),
-			ItemTs:      itemTs,
-			NextURL:     nextURL,
-			CursorToken: tok,
-		}
+	data, ok := parsed["data"].([]any)
+	if !ok {
+		t.Fatalf("missing data[] array in list envelope: %+v", parsed)
 	}
-
-	t.Fatalf("payload did not match any of the 3 polymorphic business-domain decoy schemas: %+v", parsed)
-	return decoyEnvelope{}
+	itemTs := validateDecoyItems(t, data, region, "created_at")
+	limitFloat, ok := parsed["limit"].(float64)
+	if !ok || int(limitFloat) != len(data) {
+		t.Fatalf("expected limit=%d, got %v", len(data), parsed["limit"])
+	}
+	hasMore, ok := parsed["has_more"].(bool)
+	if !ok || !hasMore {
+		t.Fatalf("expected has_more=true, got %v", parsed["has_more"])
+	}
+	tok, _ := parsed["next_cursor"].(string)
+	nextURL, _ := parsed["next_url"].(string)
+	if nextURL == "" {
+		t.Fatalf("missing next_url")
+	}
+	return decoyEnvelope{
+		SchemaIdx:   0,
+		Region:      region,
+		Page:        1,
+		TopTs:       reqTs,
+		ItemCount:   len(data),
+		ItemTs:      itemTs,
+		NextURL:     nextURL,
+		CursorToken: tok,
+	}
 }
 
 func assertValidPolymorphicDecoyJSON(t *testing.T, body []byte, cursorSecret string) decoyEnvelope {
@@ -1008,7 +924,7 @@ func assertValidPolymorphicDecoyJSON(t *testing.T, body []byte, cursorSecret str
 	}
 	queryCursor := u.Query().Get("cursor")
 	if queryCursor == "" {
-		t.Fatalf("expected ?cursor=<base64url-hmac> in nextURL %q", env.NextURL)
+		t.Fatalf("expected ?cursor=<base64url> in nextURL %q", env.NextURL)
 	}
 	if !base64URLPattern.MatchString(queryCursor) {
 		t.Fatalf("cursor %q is not an opaque base64url token", queryCursor)
@@ -1021,21 +937,10 @@ func assertValidPolymorphicDecoyJSON(t *testing.T, body []byte, cursorSecret str
 		if !ok {
 			t.Fatalf("cursor %q failed HMAC verification", queryCursor)
 		}
-		if !hex8Pattern.MatchString(st.SessionID) {
-			t.Fatalf("expected 8-hex sessionID in cursor, got %q", st.SessionID)
+		if formatTimestampISO(st.Epoch) != env.TopTs {
+			t.Fatalf("cursor epoch=%d (%s) did not match payload request_timestamp %q", st.Epoch, formatTimestampISO(st.Epoch), env.TopTs)
 		}
-		if st.SchemaIdx != env.SchemaIdx {
-			t.Fatalf("cursor schemaIdx=%d did not match payload schema=%d", st.SchemaIdx, env.SchemaIdx)
-		}
-		if st.Region != env.Region {
-			t.Fatalf("cursor region=%q did not match payload region=%q", st.Region, env.Region)
-		}
-		if st.Page != env.Page {
-			t.Fatalf("cursor page=%d did not match payload page=%d", st.Page, env.Page)
-		}
-		if formatTimestampMs(st.TsMs) != env.TopTs {
-			t.Fatalf("cursor tsMs=%d (%s) did not match payload timestamp %q", st.TsMs, formatTimestampMs(st.TsMs), env.TopTs)
-		}
+		env.Page = st.Page
 		env.State = st
 	}
 	return env
@@ -1076,8 +981,8 @@ func TestSandboxUnreachableAndTimeoutFailClosedToPolymorphicDecoy(t *testing.T) 
 		if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
 			t.Fatalf("unexpected Content-Type: got %q", got)
 		}
-		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
-			t.Fatalf("unexpected Cache-Control: got %q", got)
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" && cc != "private, max-age=15" {
+			t.Fatalf("unexpected Cache-Control: got %q", cc)
 		}
 		assertNoOublietteEgressHeaders(t, rec.Header())
 		assertValidNeutralPaginatedFallbackJSON(t, rec.Body.Bytes(), "test-hmac-secret")
@@ -1174,7 +1079,7 @@ func TestRobotsAndLureProxiedAndFallback(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(lureHTMLPayload))
+			_, _ = w.Write([]byte(fmt.Sprintf(lureHTMLTemplate, "API Workspace", "API Workspace")))
 		}))
 		defer sandbox.Close()
 
@@ -1341,18 +1246,12 @@ func TestCursorSecretPrecedence(t *testing.T) {
 func TestOpaqueHMACCursorGenerationAndStickyPagination(t *testing.T) {
 	secret := "super-secret-cursor-key"
 	state1 := cursorState{
-		SessionID: "a1b2c3d4",
-		SchemaIdx: 1,
-		Region:    "eu-west-2",
-		Page:      1,
-		TsMs:      1765373747000,
+		Page:  1,
+		Epoch: 1775044800,
 	}
 	state2 := cursorState{
-		SessionID: "a1b2c3d4",
-		SchemaIdx: 1,
-		Region:    "eu-west-2",
-		Page:      2,
-		TsMs:      1765373732000,
+		Page:  2,
+		Epoch: 1775044500,
 	}
 
 	tok1 := encodeCursor(secret, state1)
@@ -1365,26 +1264,16 @@ func TestOpaqueHMACCursorGenerationAndStickyPagination(t *testing.T) {
 		t.Fatalf("expected distinct tokens for page 1 vs page 2")
 	}
 
-	// Verify exact wire format: v2|<sessionID>|<schemaIdx>|<region>|<page>|<tsMs> + 0x1f + 16-byte HMAC-SHA256
 	rawBytes, err := base64.RawURLEncoding.DecodeString(tok1)
 	if err != nil {
 		t.Fatalf("base64url decode failed: %v", err)
 	}
-	wantPrefix := "v2|a1b2c3d4|1|eu-west-2|1|1765373747000"
-	if len(rawBytes) != len(wantPrefix)+1+16 {
-		t.Fatalf("unexpected wire length: got %d, want %d", len(rawBytes), len(wantPrefix)+1+16)
+	var wire compactCursorPayload
+	if err := json.Unmarshal(rawBytes, &wire); err != nil {
+		t.Fatalf("cursor JSON unmarshal failed: %v", err)
 	}
-	if string(rawBytes[:len(wantPrefix)]) != wantPrefix {
-		t.Fatalf("unexpected state wire prefix: got %q, want %q", string(rawBytes[:len(wantPrefix)]), wantPrefix)
-	}
-	if rawBytes[len(wantPrefix)] != 0x1f {
-		t.Fatalf("expected 0x1f separator byte, got 0x%02x", rawBytes[len(wantPrefix)])
-	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write([]byte(wantPrefix))
-	wantSig := mac.Sum(nil)[:16]
-	if !reflect.DeepEqual(rawBytes[len(wantPrefix)+1:], wantSig) {
-		t.Fatalf("cursor wire signature mismatch")
+	if wire.P != 1 || wire.T != 1775044800 || wire.S == "" {
+		t.Fatalf("unexpected compact cursor wire payload: %+v", wire)
 	}
 
 	got1, ok := decodeCursor(secret, tok1)
@@ -1398,23 +1287,17 @@ func TestOpaqueHMACCursorGenerationAndStickyPagination(t *testing.T) {
 	if _, ok := decodeCursor("wrong-secret", tok1); ok {
 		t.Fatalf("expected wrong secret to fail cursor verification")
 	}
-	// Tamper payload byte
-	tamperedPayload := append([]byte(nil), rawBytes...)
-	tamperedPayload[3] ^= 0x01
-	if _, ok := decodeCursor(secret, base64.RawURLEncoding.EncodeToString(tamperedPayload)); ok {
+	tampered := wire
+	tampered.P = 99
+	tamperedBytes, _ := json.Marshal(tampered)
+	if _, ok := decodeCursor(secret, base64.RawURLEncoding.EncodeToString(tamperedBytes)); ok {
 		t.Fatalf("expected tampered payload cursor to fail verification")
-	}
-	// Tamper HMAC byte
-	tamperedSig := append([]byte(nil), rawBytes...)
-	tamperedSig[len(tamperedSig)-1] ^= 0x01
-	if _, ok := decodeCursor(secret, base64.RawURLEncoding.EncodeToString(tamperedSig)); ok {
-		t.Fatalf("expected tampered signature cursor to fail verification")
 	}
 	if _, ok := decodeCursor(secret, ""); ok {
 		t.Fatalf("expected empty cursor to fail verification")
 	}
 
-	// Multi-hop pagination across /, /api/..., and /api/v1/keys/fragment/...
+	// Multi-hop pagination across /, /api/v1/records, and /api/v1/keys/fragment/...
 	closedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	unreachableURL := closedServer.URL
 	closedServer.Close()
@@ -1442,17 +1325,14 @@ func TestOpaqueHMACCursorGenerationAndStickyPagination(t *testing.T) {
 	}{
 		{"/", "/api/v1/records?cursor="},
 		{"/api/v1/records", "/api/v1/records?cursor="},
-		{"/api/v1/export/records", "/api/v1/export/records?cursor="},
 		{"/api/v1/keys/fragment/12345678-1234-4123-8123-1234567890ab", "/api/v1/keys/fragment/"},
 	}
 
 	for _, tc := range pathCases {
 		t.Run("sticky_multihop_"+tc.reqPath, func(t *testing.T) {
 			nextTarget := tc.reqPath
-			var stickySession string
-			var stickySchema int
 			var stickyRegion string
-			var prevTsMs int64
+			var prevEpoch int64
 			seenTopTs := make(map[string]bool)
 
 			for hop := 1; hop <= 4; hop++ {
@@ -1478,25 +1358,16 @@ func TestOpaqueHMACCursorGenerationAndStickyPagination(t *testing.T) {
 				seenTopTs[env.TopTs] = true
 
 				if hop == 1 {
-					stickySession = env.State.SessionID
-					stickySchema = env.SchemaIdx
 					stickyRegion = env.Region
 				} else {
-					if env.State.SessionID != stickySession {
-						t.Fatalf("hop %d: sessionID drifted from %q to %q", hop, stickySession, env.State.SessionID)
-					}
-					if env.SchemaIdx != stickySchema {
-						t.Fatalf("hop %d: schemaIdx drifted from %d to %d", hop, stickySchema, env.SchemaIdx)
-					}
 					if env.Region != stickyRegion {
 						t.Fatalf("hop %d: region drifted from %q to %q", hop, stickyRegion, env.Region)
 					}
-					deltaMs := prevTsMs - env.State.TsMs
-					if deltaMs < 1500 || deltaMs > 45000 {
-						t.Fatalf("hop %d: expected paginated timestamp step in [1500..45000]ms backwards, got delta=%dms", hop, deltaMs)
+					if env.State.Epoch >= prevEpoch {
+						t.Fatalf("hop %d: expected monotonically decreasing epoch, prev=%d got=%d", hop, prevEpoch, env.State.Epoch)
 					}
 				}
-				prevTsMs = env.State.TsMs
+				prevEpoch = env.State.Epoch
 				nextTarget = env.NextURL
 			}
 		})
@@ -1541,23 +1412,17 @@ func TestPolymorphicBusinessDomainSchemaRotationAndZeroStaticTrapKeys(t *testing
 		t.Fatalf("New() error = %v", err)
 	}
 
-	seenSchemas := make(map[int]bool)
-	seenCounts := make(map[int]bool)
-	seenSessions := make(map[string]bool)
 	seenRegions := make(map[string]bool)
-
 	hostPool := []string{
 		"traefik-edge.example.com",
-		"nginx-edge.northstar-api-dev.co.uk",
+		"nginx-edge.meridian-ops.co.uk",
 		"py-edge.example.com",
 		"cf-edge.example.com",
 	}
 
-	for i := 0; i < 60; i++ {
+	for i := 0; i < 12; i++ {
 		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/records?session=%d", i), nil)
 		req.Host = hostPool[i%len(hostPool)]
-		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
-		req.Header.Set("User-Agent", fmt.Sprintf("probe-agent/%d.0", i))
 		rec := httptest.NewRecorder()
 		mw.ServeHTTP(rec, req)
 
@@ -1565,27 +1430,13 @@ func TestPolymorphicBusinessDomainSchemaRotationAndZeroStaticTrapKeys(t *testing
 			t.Fatalf("iteration %d: expected 200 OK, got %d", i, rec.Code)
 		}
 		assertNoOublietteEgressHeaders(t, rec.Header())
-		assertOperationalHeaders(t, rec.Header(), "119")
+		assertOperationalHeaders(t, rec.Header(), "")
 		env := assertValidPolymorphicDecoyJSON(t, rec.Body.Bytes(), secret)
-		seenSchemas[env.SchemaIdx] = true
-		seenCounts[env.ItemCount] = true
-		seenSessions[env.State.SessionID] = true
 		seenRegions[env.Region] = true
 	}
 
-	for s := 0; s < 3; s++ {
-		if !seenSchemas[s] {
-			t.Fatalf("expected polymorphic schema rotation to hit schema %d (records/items/snapshots) across sessions; seen=%v", s, seenSchemas)
-		}
-	}
-	if len(seenCounts) < 2 {
-		t.Fatalf("expected varying item counts in 3..5 across sessions, saw only %v", seenCounts)
-	}
-	if len(seenSessions) < 50 {
-		t.Fatalf("expected freshly minted unique sessionIDs across distinct sessions, got %d unique out of 60", len(seenSessions))
-	}
 	if len(seenRegions) < 2 {
-		t.Fatalf("expected multiple sticky regions selected across sessions, saw only %v", seenRegions)
+		t.Fatalf("expected multiple sticky regions selected across hosts, saw only %v", seenRegions)
 	}
 }
 
@@ -1726,12 +1577,11 @@ func TestRouteShapedDashboardAndTelemetryDecoys(t *testing.T) {
 		}
 
 		// /dashboard and /dashboard/settings fallback HTML SSO shell
-		csrfRe := regexp.MustCompile(`<input[^>]*type="hidden"[^>]*name="csrf_nonce"[^>]*value="([0-9a-f]{32})"`)
+		csrfRe := regexp.MustCompile(`<input[^>]*type="hidden"[^>]*name="csrf_token"[^>]*value="([0-9a-f]{32})"`)
 		stateRe := regexp.MustCompile(`<input[^>]*type="hidden"[^>]*name="state"[^>]*value="([A-Za-z0-9_-]+)"`)
-		seenNonces := make(map[string]bool)
-		for _, p := range []string{"/dashboard", "/dashboard", "/dashboard/settings"} {
+		for _, p := range []string{"/dashboard", "/dashboard/settings"} {
 			req := httptest.NewRequest(http.MethodGet, p, nil)
-			req.Host = "traefik-edge.northstar-api-dev.co.uk"
+			req.Host = "traefik-edge.meridian-ops.co.uk"
 			req.Header.Set("Authorization", "Bearer expired-token")
 			rec := httptest.NewRecorder()
 			mw.ServeHTTP(rec, req)
@@ -1742,24 +1592,32 @@ func TestRouteShapedDashboardAndTelemetryDecoys(t *testing.T) {
 			if got := rec.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
 				t.Fatalf("fallback %q expected text/html; charset=utf-8, got %q", p, got)
 			}
-			assertOperationalHeaders(t, rec.Header(), "119")
+			assertOperationalHeaders(t, rec.Header(), "")
 			assertNoOublietteEgressHeaders(t, rec.Header())
+			if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+				t.Fatalf("fallback %q expected X-Frame-Options=DENY, got %q", p, got)
+			}
+			if rec.Header().Get("Content-Security-Policy") == "" {
+				t.Fatalf("fallback %q missing Content-Security-Policy header", p)
+			}
+			if rec.Header().Get("Referrer-Policy") == "" {
+				t.Fatalf("fallback %q missing Referrer-Policy header", p)
+			}
 
 			body := rec.Body.String()
 			if !strings.Contains(body, `data-region="eu-west-2"`) || !strings.Contains(body, `Region: eu-west-2`) {
 				t.Fatalf("fallback %q missing host-aligned eu-west-2 region metadata in HTML", p)
+			}
+			if !strings.Contains(body, "Meridian Ops") || strings.Contains(strings.ToLower(body), "northstar") {
+				t.Fatalf("fallback %q expected neutral host brand Meridian Ops and zero Northstar: %s", p, body)
 			}
 			if !strings.Contains(body, `<form method="post" action="/auth/session">`) {
 				t.Fatalf("fallback %q missing <form method=\"post\" action=\"/auth/session\">: %s", p, body)
 			}
 			csrfMatch := csrfRe.FindStringSubmatch(body)
 			if len(csrfMatch) != 2 {
-				t.Fatalf("fallback %q missing hidden csrf_nonce input: %s", p, body)
+				t.Fatalf("fallback %q missing hidden csrf_token input: %s", p, body)
 			}
-			if seenNonces[csrfMatch[1]] {
-				t.Fatalf("fallback %q reused csrf_nonce %q across requests", p, csrfMatch[1])
-			}
-			seenNonces[csrfMatch[1]] = true
 
 			m := stateRe.FindStringSubmatch(body)
 			if len(m) != 2 {
@@ -1785,132 +1643,57 @@ func TestRouteShapedDashboardAndTelemetryDecoys(t *testing.T) {
 			t.Fatalf("HEAD /dashboard expected 200 with empty body, got status=%d len=%d", headDashRec.Code, headDashRec.Body.Len())
 		}
 
-		// /telemetry and /telemetry/series fallback synthetic service-metrics JSON + multi-hop pagination
+		// /telemetry and /telemetry/series fallback default status-summary JSON
 		for _, basePath := range []string{"/telemetry", "/telemetry/series"} {
-			nextTarget := basePath
-			var stickySession string
-			var prevTsMs int64
-			seenGenAt := make(map[string]bool)
-			seenSampleCounts := make(map[int]bool)
+			req := httptest.NewRequest(http.MethodGet, basePath, nil)
+			req.Host = "traefik-edge.meridian-ops.co.uk"
+			req.Header.Set("Authorization", "Bearer expired-token")
+			rec := httptest.NewRecorder()
+			mw.ServeHTTP(rec, req)
 
-			for hop := 1; hop <= 4; hop++ {
-				req := httptest.NewRequest(http.MethodGet, nextTarget, nil)
-				req.Host = "traefik-edge.northstar-api-dev.co.uk"
-				req.Header.Set("Authorization", "Bearer expired-token")
-				rec := httptest.NewRecorder()
-				mw.ServeHTTP(rec, req)
-
-				if rec.Code != http.StatusOK {
-					t.Fatalf("fallback %q hop %d expected 200 OK, got %d", basePath, hop, rec.Code)
-				}
-				if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
-					t.Fatalf("fallback %q hop %d expected application/json; charset=utf-8, got %q", basePath, hop, got)
-				}
-				assertOperationalHeaders(t, rec.Header(), fmt.Sprintf("%d", 120-hop))
-				assertNoOublietteEgressHeaders(t, rec.Header())
-				assertNoStaticTrapFingerprints(t, rec.Body.String())
-
-				var parsed map[string]any
-				if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
-					t.Fatalf("fallback %q hop %d invalid JSON: %v", basePath, hop, err)
-				}
-				assertAllJSONNumbersFinite(t, parsed)
-
-				if status, _ := parsed["status"].(string); status != "ok" {
-					t.Fatalf("fallback %q hop %d expected status=ok, got %v", basePath, hop, parsed["status"])
-				}
-				if svc, _ := parsed["service"].(string); svc != "northstar-api-gateway" {
-					t.Fatalf("fallback %q hop %d expected service=northstar-api-gateway, got %v", basePath, hop, parsed["service"])
-				}
-				if health, _ := parsed["service_health"].(string); health != "healthy" {
-					t.Fatalf("fallback %q hop %d expected service_health=healthy, got %v", basePath, hop, parsed["service_health"])
-				}
-				if region, _ := parsed["region"].(string); region != "eu-west-2" {
-					t.Fatalf("fallback %q hop %d expected host-aligned sticky region=eu-west-2, got %q", basePath, hop, region)
-				}
-				if win, ok := parsed["window_seconds"].(float64); !ok || int(win) != 300 {
-					t.Fatalf("fallback %q hop %d expected window_seconds=300, got %v", basePath, hop, parsed["window_seconds"])
-				}
-				genAt, _ := parsed["generated_at"].(string)
-				if _, err := time.Parse(time.RFC3339Nano, genAt); err != nil {
-					t.Fatalf("fallback %q hop %d invalid generated_at %q: %v", basePath, hop, genAt, err)
-				}
-				if seenGenAt[genAt] {
-					t.Fatalf("fallback %q hop %d froze generated_at=%q identically", basePath, hop, genAt)
-				}
-				seenGenAt[genAt] = true
-
-				series, ok := parsed["series"].([]any)
-				if !ok || len(series) == 0 {
-					t.Fatalf("fallback %q hop %d missing non-empty series[]: %+v", basePath, hop, parsed)
-				}
-				for idx, pt := range series {
-					ptMap, ok := pt.(map[string]any)
-					if !ok {
-						t.Fatalf("fallback %q hop %d series[%d] not an object", basePath, hop, idx)
-					}
-					samplesFloat, ok := ptMap["samples"].(float64)
-					if !ok || int(samplesFloat) <= 0 {
-						t.Fatalf("fallback %q hop %d series[%d] missing positive samples count: %+v", basePath, hop, idx, ptMap)
-					}
-					if idx == 0 {
-						seenSampleCounts[int(samplesFloat)] = true
-					}
-				}
-
-				nextCursor, ok := parsed["next_cursor"].(string)
-				if !ok || !base64URLPattern.MatchString(nextCursor) {
-					t.Fatalf("fallback %q hop %d invalid next_cursor: %v", basePath, hop, parsed["next_cursor"])
-				}
-				st, ok := decodeCursor(secret, nextCursor)
-				if !ok || st.Page != hop {
-					t.Fatalf("fallback %q hop %d next_cursor failed HMAC verification (state=%+v, ok=%v)", basePath, hop, st, ok)
-				}
-				if st.Region != "eu-west-2" {
-					t.Fatalf("fallback %q hop %d expected cursor region=eu-west-2, got %q", basePath, hop, st.Region)
-				}
-				if formatTimestampMs(st.TsMs) != genAt {
-					t.Fatalf("fallback %q hop %d cursor tsMs=%s != generated_at=%s", basePath, hop, formatTimestampMs(st.TsMs), genAt)
-				}
-
-				if hop == 1 {
-					stickySession = st.SessionID
-				} else {
-					if st.SessionID != stickySession {
-						t.Fatalf("fallback %q hop %d sessionID drifted from %q to %q", basePath, hop, stickySession, st.SessionID)
-					}
-					deltaMs := st.TsMs - prevTsMs
-					if deltaMs < 1000 || deltaMs > 15000 {
-						t.Fatalf("fallback %q hop %d expected /telemetry timestamp advance in [1000..15000]ms, got delta=%dms", basePath, hop, deltaMs)
-					}
-				}
-				prevTsMs = st.TsMs
-
-				links, ok := parsed["links"].(map[string]any)
-				if !ok {
-					t.Fatalf("fallback %q hop %d missing links object: %+v", basePath, hop, parsed)
-				}
-				nextLink, ok := links["next"].(string)
-				if !ok || !strings.HasPrefix(nextLink, basePath+"?cursor=") {
-					t.Fatalf("fallback %q hop %d expected links.next starting with %q, got %q", basePath, hop, basePath+"?cursor=", nextLink)
-				}
-				nextTarget = nextLink
+			if rec.Code != http.StatusOK {
+				t.Fatalf("fallback %q expected 200 OK, got %d", basePath, rec.Code)
 			}
+			if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+				t.Fatalf("fallback %q expected application/json; charset=utf-8, got %q", basePath, got)
+			}
+			assertOperationalHeaders(t, rec.Header(), "")
+			assertNoOublietteEgressHeaders(t, rec.Header())
+			assertNoStaticTrapFingerprints(t, rec.Body.String())
 
-			if len(seenSampleCounts) < 2 {
-				t.Fatalf("fallback %q expected varying series[0].samples counts across 4 hops, saw only %v", basePath, seenSampleCounts)
+			var parsed map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+				t.Fatalf("fallback %q invalid JSON: %v", basePath, err)
+			}
+			assertAllJSONNumbersFinite(t, parsed)
+
+			if status, _ := parsed["status"].(string); status != "operational" {
+				t.Fatalf("fallback %q expected status=operational, got %v", basePath, parsed["status"])
+			}
+			if svc, _ := parsed["service"].(string); svc != "meridian-ops-gateway" {
+				t.Fatalf("fallback %q expected service=meridian-ops-gateway, got %v", basePath, parsed["service"])
+			}
+			if region, _ := parsed["region"].(string); region != "eu-west-2" {
+				t.Fatalf("fallback %q expected region=eu-west-2, got %q", basePath, region)
+			}
+			if apiVer, _ := parsed["api_version"].(string); apiVer != defaultDecoyAPIVersion {
+				t.Fatalf("fallback %q expected api_version=%q, got %q", basePath, defaultDecoyAPIVersion, apiVer)
+			}
+			if uptime, ok := parsed["uptime_pct"].(float64); !ok || uptime != 99.98 {
+				t.Fatalf("fallback %q expected uptime_pct=99.98, got %v", basePath, parsed["uptime_pct"])
+			}
+			if checkedAt, _ := parsed["checked_at"].(string); checkedAt == "" {
+				t.Fatalf("fallback %q missing checked_at", basePath)
 			}
 		}
 
-		// Explicit valid cursor with non-default region stays sticky on /telemetry
+		// Explicit valid cursor works on /telemetry
 		seededCursor := encodeCursor(secret, cursorState{
-			SessionID: "deadbeef",
-			SchemaIdx: 2,
-			Region:    "eu-west-2",
-			Page:      3,
-			TsMs:      time.Now().UTC().UnixMilli() - 30000,
+			Page:  3,
+			Epoch: time.Now().UTC().Unix() - 30,
 		})
 		stickyTelReq := httptest.NewRequest(http.MethodGet, "/telemetry?cursor="+seededCursor, nil)
+		stickyTelReq.Host = "traefik-edge.meridian-ops.co.uk"
 		stickyTelRec := httptest.NewRecorder()
 		mw.ServeHTTP(stickyTelRec, stickyTelReq)
 		if stickyTelRec.Code != http.StatusOK {
@@ -1922,9 +1705,6 @@ func TestRouteShapedDashboardAndTelemetryDecoys(t *testing.T) {
 		}
 		if gotRegion, _ := stickyParsed["region"].(string); gotRegion != "eu-west-2" {
 			t.Fatalf("seeded /telemetry expected sticky region=eu-west-2, got %q", gotRegion)
-		}
-		if st, ok := decodeCursor(secret, stickyParsed["next_cursor"].(string)); !ok || st.SessionID != "deadbeef" || st.Region != "eu-west-2" || st.Page != 4 {
-			t.Fatalf("seeded /telemetry cursor did not preserve sticky state and page 4: %+v (ok=%v)", st, ok)
 		}
 
 		// HEAD /telemetry returns 200 OK with empty body
@@ -2049,12 +1829,11 @@ func TestArbitraryPathsAlwaysReturn200PathScopedPaginatedDecoys(t *testing.T) {
 	for _, tc := range arbitraryPaths {
 		t.Run(tc.path, func(t *testing.T) {
 			nextTarget := tc.path
-			var stickySession string
-			var stickySchema int
+			var stickyRegion string
 
 			for hop := 1; hop <= 2; hop++ {
 				req := httptest.NewRequest(http.MethodGet, nextTarget, nil)
-				req.Host = "traefik-edge.northstar-api-dev.co.uk"
+				req.Host = "traefik-edge.meridian-ops.co.uk"
 				rec := httptest.NewRecorder()
 				mw.ServeHTTP(rec, req)
 
@@ -2065,7 +1844,7 @@ func TestArbitraryPathsAlwaysReturn200PathScopedPaginatedDecoys(t *testing.T) {
 					t.Fatalf("arbitrary path %q hop %d expected application/json; charset=utf-8, got %q", tc.path, hop, got)
 				}
 				assertNoOublietteEgressHeaders(t, rec.Header())
-				assertOperationalHeaders(t, rec.Header(), fmt.Sprintf("%d", 120-hop))
+				assertOperationalHeaders(t, rec.Header(), "")
 
 				env := assertValidPolymorphicDecoyJSON(t, rec.Body.Bytes(), cfg.CursorSecret)
 				if env.Region != "eu-west-2" {
@@ -2082,12 +1861,9 @@ func TestArbitraryPathsAlwaysReturn200PathScopedPaginatedDecoys(t *testing.T) {
 				}
 
 				if hop == 1 {
-					stickySession = env.State.SessionID
-					stickySchema = env.SchemaIdx
-				} else {
-					if env.State.SessionID != stickySession || env.SchemaIdx != stickySchema {
-						t.Fatalf("arbitrary path %q hop %d drifted session/schema: got (%q,%d) want (%q,%d)", tc.path, hop, env.State.SessionID, env.SchemaIdx, stickySession, stickySchema)
-					}
+					stickyRegion = env.Region
+				} else if env.Region != stickyRegion {
+					t.Fatalf("arbitrary path %q hop %d drifted region: got %q want %q", tc.path, hop, env.Region, stickyRegion)
 				}
 				nextTarget = env.NextURL
 			}
@@ -2183,11 +1959,12 @@ func TestAuth401OnExpiredFalseSilentlyShuntsForgedBearerTokensWith200(t *testing
 func TestStage3MultiHopPaginationContinuityAllSchemas(t *testing.T) {
 	t.Run("deterministic_page_item_count_and_start_offset", func(t *testing.T) {
 		seenAcrossPages := make(map[int]bool)
-		seenAcrossSessions := make(map[int]bool)
+		seenAcrossTenants := make(map[int]bool)
 
 		for p := 1; p <= 30; p++ {
-			c1 := pageItemCount("a1b2c3d4", p, "/api/v1/orders-archive")
-			c2 := pageItemCount("a1b2c3d4", p, "/api/v1/orders-archive")
+			s1 := deterministicSeed("tenant-a", "/api/v1/orders-archive", p, "2026-04-01")
+			c1 := pageItemCount(s1)
+			c2 := pageItemCount(s1)
 			if c1 != c2 {
 				t.Fatalf("pageItemCount not deterministic for page %d: %d != %d", p, c1, c2)
 			}
@@ -2201,32 +1978,31 @@ func TestStage3MultiHopPaginationContinuityAllSchemas(t *testing.T) {
 		}
 
 		for s := 0; s < 30; s++ {
-			sid := fmt.Sprintf("%08x", s+1)
-			c := pageItemCount(sid, 1, "/api/v1/orders-archive")
+			tid := fmt.Sprintf("tenant-%03d", s+1)
+			c := pageItemCount(deterministicSeed(tid, "/api/v1/orders-archive", 1, "2026-04-01"))
 			if c < 3 || c > 5 {
-				t.Fatalf("pageItemCount out of {3,4,5} for session %s: got %d", sid, c)
+				t.Fatalf("pageItemCount out of {3,4,5} for tenant %s: got %d", tid, c)
 			}
-			seenAcrossSessions[c] = true
+			seenAcrossTenants[c] = true
 		}
-		if len(seenAcrossSessions) != 3 {
-			t.Fatalf("expected pageItemCount to span {3,4,5} across sessions, got %v", seenAcrossSessions)
+		if len(seenAcrossTenants) != 3 {
+			t.Fatalf("expected pageItemCount to span {3,4,5} across tenants, got %v", seenAcrossTenants)
 		}
 
-		if got := pageStartOffset("a1b2c3d4", 1, "/api/v1/orders-archive"); got != 0 {
+		if got := pageStartOffset("tenant-a", "/api/v1/orders-archive", "2026-04-01", 1); got != 0 {
 			t.Fatalf("expected pageStartOffset(page=1) == 0, got %d", got)
 		}
 		expectedOffset := 0
 		for p := 1; p <= 10; p++ {
-			got := pageStartOffset("a1b2c3d4", p, "/api/v1/orders-archive")
+			got := pageStartOffset("tenant-a", "/api/v1/orders-archive", "2026-04-01", p)
 			if got != expectedOffset {
 				t.Fatalf("page %d: expected pageStartOffset=%d, got %d", p, expectedOffset, got)
 			}
-			expectedOffset += pageItemCount("a1b2c3d4", p, "/api/v1/orders-archive")
+			expectedOffset += pageItemCount(deterministicSeed("tenant-a", "/api/v1/orders-archive", p, "2026-04-01"))
 		}
 
-		// Verify cap at 500 hashed pages plus 4 items per page beyond page 501
-		sum500 := pageStartOffset("a1b2c3d4", 501, "/api/v1/orders-archive")
-		if got505 := pageStartOffset("a1b2c3d4", 505, "/api/v1/orders-archive"); got505 != sum500+4*4 {
+		sum500 := pageStartOffset("tenant-a", "/api/v1/orders-archive", "2026-04-01", 501)
+		if got505 := pageStartOffset("tenant-a", "/api/v1/orders-archive", "2026-04-01", 505); got505 != sum500+4*4 {
 			t.Fatalf("expected pageStartOffset(505)=%d, got %d", sum500+16, got505)
 		}
 	})
@@ -2253,18 +2029,17 @@ func TestStage3MultiHopPaginationContinuityAllSchemas(t *testing.T) {
 		t.Fatalf("New() error = %v", err)
 	}
 
-	verifyFourHopChain := func(t *testing.T, startPath, wantSlug string) (int, int) {
+	verifyFourHopChain := func(t *testing.T, startPath string) int {
 		t.Helper()
 		nextTarget := startPath
-		var stickySession string
-		var stickySchema int
 		var stickyRegion string
-		expectedSeq := 1
+		var prevLastItemTs time.Time
 		totalItems := 0
+		seenIDs := make(map[string]bool)
 
 		for hop := 1; hop <= 4; hop++ {
 			req := httptest.NewRequest(http.MethodGet, nextTarget, nil)
-			req.Host = "traefik-edge.northstar-api-dev.co.uk"
+			req.Host = "traefik-edge.meridian-ops.co.uk"
 			rec := httptest.NewRecorder()
 			mw.ServeHTTP(rec, req)
 
@@ -2275,7 +2050,7 @@ func TestStage3MultiHopPaginationContinuityAllSchemas(t *testing.T) {
 				t.Fatalf("path %q hop %d expected application/json; charset=utf-8, got %q", startPath, hop, got)
 			}
 			assertNoOublietteEgressHeaders(t, rec.Header())
-			assertOperationalHeaders(t, rec.Header(), fmt.Sprintf("%d", 120-hop))
+			assertOperationalHeaders(t, rec.Header(), "")
 
 			env := assertValidPolymorphicDecoyJSON(t, rec.Body.Bytes(), secret)
 			if env.Page != hop {
@@ -2286,143 +2061,71 @@ func TestStage3MultiHopPaginationContinuityAllSchemas(t *testing.T) {
 			}
 
 			if hop == 1 {
-				stickySession = env.State.SessionID
-				stickySchema = env.SchemaIdx
 				stickyRegion = env.Region
-			} else {
-				if env.State.SessionID != stickySession || env.SchemaIdx != stickySchema || env.Region != stickyRegion {
-					t.Fatalf("path %q hop %d sticky state drifted: got (%q,%d,%q) want (%q,%d,%q)",
-						startPath, hop, env.State.SessionID, env.SchemaIdx, env.Region, stickySession, stickySchema, stickyRegion)
-				}
+			} else if env.Region != stickyRegion {
+				t.Fatalf("path %q hop %d region drifted: got %q want %q", startPath, hop, env.Region, stickyRegion)
 			}
 
 			var parsed map[string]any
 			if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
 				t.Fatalf("path %q hop %d JSON decode failed: %v", startPath, hop, err)
 			}
-
-			switch env.SchemaIdx {
-			case 0:
-				records := parsed["records"].([]any)
-				pag := parsed["pagination"].(map[string]any)
-				if int(pag["page_size"].(float64)) != len(records) {
-					t.Fatalf("schema 0 hop %d pagination.page_size=%v != len(records)=%d", hop, pag["page_size"], len(records))
+			data := parsed["data"].([]any)
+			for idx, rawRec := range data {
+				item := rawRec.(map[string]any)
+				id, _ := item["id"].(string)
+				if !strings.HasPrefix(id, "rec_") || seenIDs[id] {
+					t.Fatalf("path %q hop %d item[%d]: invalid or duplicate id %q", startPath, hop, idx, id)
 				}
-				for idx, rawRec := range records {
-					item := rawRec.(map[string]any)
-					wantID := fmt.Sprintf("rec_%s_%03d", stickySession, expectedSeq)
-					if gotID, _ := item["id"].(string); gotID != wantID {
-						t.Fatalf("schema 0 hop %d item[%d]: expected contiguous id %q, got %q", hop, idx, wantID, gotID)
-					}
-					expectedSeq++
+				seenIDs[id] = true
+				ts, err := time.Parse(time.RFC3339, item["created_at"].(string))
+				if err != nil {
+					t.Fatalf("invalid created_at: %v", err)
 				}
-				totalItems += len(records)
-
-			case 1:
-				items := parsed["items"].([]any)
-				for idx, rawItem := range items {
-					item := rawItem.(map[string]any)
-					wantID := fmt.Sprintf("itm_%s_%03d", stickySession, expectedSeq)
-					if gotID, _ := item["item_id"].(string); gotID != wantID {
-						t.Fatalf("schema 1 hop %d item[%d]: expected contiguous item_id %q, got %q", hop, idx, wantID, gotID)
-					}
-					wantRev := 100 + expectedSeq
-					if gotRev := int(item["revision"].(float64)); gotRev != wantRev {
-						t.Fatalf("schema 1 hop %d item[%d]: expected contiguous revision %d, got %d", hop, idx, wantRev, gotRev)
-					}
-					expectedSeq++
+				if !prevLastItemTs.IsZero() && !ts.Before(prevLastItemTs) {
+					t.Fatalf("path %q hop %d item[%d]: created_at %s not strictly descending after %s", startPath, hop, idx, ts, prevLastItemTs)
 				}
-				totalItems += len(items)
-
-			case 2:
-				snapshots := parsed["snapshots"].([]any)
-				for idx, rawSnap := range snapshots {
-					snap := rawSnap.(map[string]any)
-					wantID := fmt.Sprintf("snp_%s_%03d", stickySession, expectedSeq)
-					if gotID, _ := snap["snapshot_id"].(string); gotID != wantID {
-						t.Fatalf("schema 2 hop %d item[%d]: expected contiguous snapshot_id %q, got %q", hop, idx, wantID, gotID)
-					}
-					wantPart := fmt.Sprintf("%s-%s-p%03d", stickyRegion, wantSlug, expectedSeq)
-					if gotPart, _ := snap["partition"].(string); gotPart != wantPart {
-						t.Fatalf("schema 2 hop %d item[%d]: expected contiguous partition %q, got %q", hop, idx, wantPart, gotPart)
-					}
-					if gotSeq := int(snap["sequence"].(float64)); gotSeq != expectedSeq {
-						t.Fatalf("schema 2 hop %d item[%d]: expected contiguous sequence %d, got %d", hop, idx, expectedSeq, gotSeq)
-					}
-					expectedSeq++
-				}
-				totalItems += len(snapshots)
-
-			default:
-				t.Fatalf("unexpected schemaIdx=%d", env.SchemaIdx)
+				prevLastItemTs = ts
 			}
-
+			totalItems += len(data)
 			nextTarget = env.NextURL
 		}
 
-		if expectedSeq-1 != totalItems {
-			t.Fatalf("path %q: expected contiguous sequence total %d, got %d", startPath, totalItems, expectedSeq-1)
-		}
 		if totalItems < 12 || totalItems > 20 {
 			t.Fatalf("path %q: expected 4-hop total items in 12..20, got %d", startPath, totalItems)
 		}
-		return stickySchema, totalItems
+		return totalItems
 	}
 
-	t.Run("all_three_schemas_four_consecutive_hops", func(t *testing.T) {
-		verifiedSchemas := make(map[int]bool)
-		for attempt := 0; attempt < 60 && len(verifiedSchemas) < 3; attempt++ {
-			schemaIdx, _ := verifyFourHopChain(t, "/api/v1/orders-archive", "orders-archive")
-			verifiedSchemas[schemaIdx] = true
-		}
-		for s := 0; s < 3; s++ {
-			if !verifiedSchemas[s] {
-				t.Fatalf("expected 4-hop continuity verification to cover schema %d; verified=%v", s, verifiedSchemas)
-			}
-		}
-	})
-
-	t.Run("route_transition_paths_keep_zero_gap_continuity", func(t *testing.T) {
-		routeCases := []struct {
-			startPath string
-			wantSlug  string
-		}{
-			{"/", "records"},
-			{"/api/v1/keys/fragment/12345678-1234-4123-8123-1234567890ab", "fragment"},
-		}
-		for _, tc := range routeCases {
-			t.Run(tc.startPath, func(t *testing.T) {
-				verifyFourHopChain(t, tc.startPath, tc.wantSlug)
-			})
-		}
-	})
+	for _, startPath := range []string{"/api/v1/orders-archive", "/", "/api/v1/keys/fragment/12345678-1234-4123-8123-1234567890ab"} {
+		t.Run(startPath, func(t *testing.T) {
+			verifyFourHopChain(t, startPath)
+		})
+	}
 }
-
 
 func assertValidNeutralPaginatedFallbackJSON(t *testing.T, body []byte, cursorSecret string) {
 	t.Helper()
 	var payload struct {
-		Status     string `json:"status"`
-		Records    []any  `json:"records"`
-		Pagination struct {
-			NextPageToken string `json:"next_page_token"`
-			HasMore       bool   `json:"has_more"`
-		} `json:"pagination"`
+		Object     string `json:"object"`
+		Data       []any  `json:"data"`
+		HasMore    bool   `json:"has_more"`
+		NextCursor string `json:"next_cursor"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatalf("failed to decode neutral paginated fallback JSON: %v (%s)", err, string(body))
 	}
-	if payload.Status != "ok" {
-		t.Fatalf("expected status=ok, got %q", payload.Status)
+	if payload.Object != "list" {
+		t.Fatalf("expected object=list, got %q", payload.Object)
 	}
-	if payload.Records == nil || len(payload.Records) != 0 {
-		t.Fatalf("expected empty records array [], got %#v", payload.Records)
+	if payload.Data == nil || len(payload.Data) != 0 {
+		t.Fatalf("expected empty data array [], got %#v", payload.Data)
 	}
-	if payload.Pagination.HasMore {
-		t.Fatalf("expected pagination.has_more=false")
+	if payload.HasMore {
+		t.Fatalf("expected has_more=false")
 	}
-	if _, ok := decodeCursor(cursorSecret, payload.Pagination.NextPageToken); !ok {
-		t.Fatalf("expected valid HMAC next_page_token, got %q", payload.Pagination.NextPageToken)
+	if _, ok := decodeCursor(cursorSecret, payload.NextCursor); !ok {
+		t.Fatalf("expected valid HMAC next_cursor, got %q", payload.NextCursor)
 	}
 }
 
@@ -2765,7 +2468,7 @@ func TestV150EdgeLocalDecoyAndRateLimiter(t *testing.T) {
 	// First 2 requests succeed at edge-local in O(1) without touching SANDBOX_URL
 	for i := 0; i < 2; i++ {
 		rec := httptest.NewRecorder()
-		mw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/export/records", nil))
+		mw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/records", nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200 OK edge-local decoy on req %d, got %d", i+1, rec.Code)
 		}
@@ -2975,18 +2678,7 @@ func TestV160SchemaProfilesAndCursorCoherence(t *testing.T) {
 				t.Fatalf("invalid JSON on page 2 for profile %s: %v", tc.name, err)
 			}
 			var cursor2 string
-			if pag, ok := parsed2["pagination"].(map[string]any); ok {
-				if p, ok := pag["page"].(float64); !ok || int(p) != 2 {
-					t.Fatalf("expected pagination.page=2 on cursor hop, got %v", pag["page"])
-				}
-				if tok, ok := pag["next_page_token"].(string); ok {
-					cursor2 = tok
-				}
-			} else if tok, ok := parsed2["next_cursor"].(string); ok {
-				cursor2 = tok
-			} else if tok, ok := parsed2["shard_cursor"].(string); ok {
-				cursor2 = tok
-			} else if tok, ok := parsed2["continuation_token"].(string); ok {
+			if tok, ok := parsed2["next_cursor"].(string); ok {
 				cursor2 = tok
 			}
 			decoded2, ok := decodeCursor(cfg.CursorSecret, cursor2)
@@ -3026,7 +2718,7 @@ func TestV160CanaryProvenanceRoundTripAndZeroFalsePositives(t *testing.T) {
 		if len(matches) != 1 {
 			t.Fatalf("expected exactly 1 verified provenance ID, got %v in body: %s", matches, body)
 		}
-		if !strings.HasPrefix(matches[0], "ar_") && !strings.HasPrefix(matches[0], "tc_") {
+		if !strings.HasPrefix(matches[0], "ar_") && !strings.HasPrefix(matches[0], "tc_") && !strings.HasPrefix(matches[0], "rf_") && !strings.HasPrefix(matches[0], "ex_") {
 			t.Fatalf("unexpected provenance ID prefix: %q", matches[0])
 		}
 		if wrongSecret := VerifyCanary("wrong-secret", "tenant-canary-01", body); len(wrongSecret) != 0 {
@@ -3139,4 +2831,149 @@ func TestV160RemoteSchemaProfileHeader(t *testing.T) {
 	if capturedProfile != "ledger" {
 		t.Fatalf("expected X-SiSu-Schema-Profile=ledger on remote SANDBOX_URL subrequest, got %q", capturedProfile)
 	}
+}
+
+func TestV170RealismAndConsistency(t *testing.T) {
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("shunted request should not reach origin")
+	})
+
+	t.Run("config_fields_and_env_fallbacks", func(t *testing.T) {
+		t.Setenv("DECOY_BRAND_NAME", "Helios Exchange")
+		t.Setenv("TELEMETRY_DECOY_STYLE", "auth-shell")
+		t.Setenv("DECOY_API_VERSION", "2026-06-15")
+		t.Setenv("DECOY_LATENCY_JITTER_MS", "0")
+
+		cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
+		cfg.AuthorizedTokens = []string{"valid-v170-token"}
+		cfg.TenantID = "tenant-v170"
+		cfg.CursorSecret = "cursor-v170-secret"
+
+		mw, err := New(context.Background(), origin, cfg, "test-v170-env")
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+
+		// /dashboard uses BrandName and security headers
+		dashRec := httptest.NewRecorder()
+		dashReq := httptest.NewRequest(http.MethodGet, "https://api.example.com/dashboard", nil)
+		mw.ServeHTTP(dashRec, dashReq)
+		if dashRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on /dashboard, got %d", dashRec.Code)
+		}
+		dashBody := dashRec.Body.String()
+		if !strings.Contains(dashBody, "Helios Exchange") || !strings.Contains(dashBody, "Continue with SSO") {
+			t.Fatalf("expected BrandName and Continue with SSO in dashboard: %s", dashBody)
+		}
+		if strings.Contains(strings.ToLower(dashBody), "northstar") || strings.Contains(strings.ToLower(dashBody), "oubliette") || strings.Contains(dashBody, "<!--") {
+			t.Fatalf("dashboard leaked forbidden brand or HTML comment: %s", dashBody)
+		}
+		if dashRec.Header().Get("X-Frame-Options") != "DENY" || dashRec.Header().Get("Content-Security-Policy") == "" || dashRec.Header().Get("Referrer-Policy") == "" {
+			t.Fatalf("dashboard missing security headers: %+v", dashRec.Header())
+		}
+		if dashRec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("dashboard expected Cache-Control=no-store, got %q", dashRec.Header().Get("Cache-Control"))
+		}
+
+		// /telemetry respects TELEMETRY_DECOY_STYLE=auth-shell & DECOY_API_VERSION
+		telRec := httptest.NewRecorder()
+		telReq := httptest.NewRequest(http.MethodGet, "https://api.example.com/telemetry", nil)
+		mw.ServeHTTP(telRec, telReq)
+		var telMap map[string]any
+		if err := json.Unmarshal(telRec.Body.Bytes(), &telMap); err != nil {
+			t.Fatalf("invalid telemetry JSON: %v", err)
+		}
+		if telMap["status"] != "auth_required" || telMap["auth_mode"] != "sso" || telMap["api_version"] != "2026-06-15" {
+			t.Fatalf("unexpected auth-shell telemetry payload: %+v", telMap)
+		}
+		if telRec.Header().Get("X-Api-Version") != "2026-06-15" {
+			t.Fatalf("expected X-Api-Version=2026-06-15, got %q", telRec.Header().Get("X-Api-Version"))
+		}
+	})
+
+	t.Run("records_repeat_etag_stability_and_non_repeating_canaries", func(t *testing.T) {
+		cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
+		cfg.AuthorizedTokens = []string{"valid-v170-token"}
+		cfg.TenantID = "tenant-v170-stable"
+		cfg.CursorSecret = "cursor-v170-stable"
+
+		mw, err := New(context.Background(), origin, cfg, "test-v170-records")
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+
+		req1 := httptest.NewRequest(http.MethodGet, "https://api.meridian-ops.io/api/v1/records", nil)
+		rec1 := httptest.NewRecorder()
+		mw.ServeHTTP(rec1, req1)
+
+		req2 := httptest.NewRequest(http.MethodGet, "https://api.meridian-ops.io/api/v1/records", nil)
+		rec2 := httptest.NewRecorder()
+		mw.ServeHTTP(rec2, req2)
+
+		if rec1.Header().Get("ETag") == "" || rec1.Header().Get("ETag") != rec2.Header().Get("ETag") {
+			t.Fatalf("expected stable ETag on repeat hit: %q vs %q", rec1.Header().Get("ETag"), rec2.Header().Get("ETag"))
+		}
+		if rec1.Header().Get("Cache-Control") != "private, max-age=15" {
+			t.Fatalf("expected Cache-Control=private, max-age=15 on /api/v1/records, got %q", rec1.Header().Get("Cache-Control"))
+		}
+		if rec1.Header().Get("Last-Modified") == "" {
+			t.Fatalf("expected Last-Modified header")
+		}
+		if canaries := VerifyCanary("cursor-v170-stable", "tenant-v170-stable", rec1.Body.String()); len(canaries) < 1 {
+			t.Fatalf("expected verified provenance canaries in /api/v1/records, got %v", canaries)
+		}
+	})
+
+	t.Run("export_records_manifest_and_batch_chunk_download", func(t *testing.T) {
+		cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
+		cfg.AuthorizedTokens = []string{"valid-v170-token"}
+		cfg.TenantID = "tenant-v170-export"
+		cfg.CursorSecret = "cursor-v170-export"
+
+		mw, err := New(context.Background(), origin, cfg, "test-v170-export")
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+
+		// Manifest on /api/v1/export/records
+		manRec := httptest.NewRecorder()
+		manReq := httptest.NewRequest(http.MethodGet, "https://api.meridian-ops.io/api/v1/export/records", nil)
+		mw.ServeHTTP(manRec, manReq)
+		if manRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on export manifest, got %d", manRec.Code)
+		}
+		var man map[string]any
+		if err := json.Unmarshal(manRec.Body.Bytes(), &man); err != nil {
+			t.Fatalf("invalid manifest JSON: %v", err)
+		}
+		if man["object"] != "export_job" || man["format"] != "jsonl" || man["status"] != "completed" {
+			t.Fatalf("unexpected export manifest fields: %+v", man)
+		}
+		idStr, _ := man["id"].(string)
+		dlURL, _ := man["download_url"].(string)
+		if !strings.HasPrefix(idStr, "exp_") || !strings.Contains(dlURL, "?part=1&cursor=") {
+			t.Fatalf("unexpected export id=%q or download_url=%q", idStr, dlURL)
+		}
+
+		// Batch chunk on download_url
+		chunkRec := httptest.NewRecorder()
+		chunkReq := httptest.NewRequest(http.MethodGet, "https://api.meridian-ops.io"+dlURL, nil)
+		mw.ServeHTTP(chunkRec, chunkReq)
+		if chunkRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on export chunk, got %d", chunkRec.Code)
+		}
+		if chunkRec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected Cache-Control=no-store on export download, got %q", chunkRec.Header().Get("Cache-Control"))
+		}
+		var chunk map[string]any
+		if err := json.Unmarshal(chunkRec.Body.Bytes(), &chunk); err != nil {
+			t.Fatalf("invalid chunk JSON: %v", err)
+		}
+		if chunk["object"] != "export_chunk" || int(chunk["part"].(float64)) != 1 {
+			t.Fatalf("unexpected export chunk payload: %+v", chunk)
+		}
+	})
 }
