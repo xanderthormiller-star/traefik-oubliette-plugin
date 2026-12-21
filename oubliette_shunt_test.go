@@ -76,6 +76,12 @@ func TestCreateConfigDefaults(t *testing.T) {
 	if cfg.DecoyExecution != decoyExecEdgeLocal {
 		t.Fatalf("expected default DecoyExecution=%q, got %q", decoyExecEdgeLocal, cfg.DecoyExecution)
 	}
+	if cfg.SchemaProfile != defaultSchemaProfile {
+		t.Fatalf("expected default SchemaProfile=%q, got %q", defaultSchemaProfile, cfg.SchemaProfile)
+	}
+	if cfg.CanaryEnabled == nil || !*cfg.CanaryEnabled {
+		t.Fatalf("expected default CanaryEnabled=true, got %v", cfg.CanaryEnabled)
+	}
 	if cfg.ShuntHTMLNavigation {
 		t.Fatalf("expected default ShuntHTMLNavigation=false, got true")
 	}
@@ -2879,5 +2885,258 @@ func TestV150PIIScrubberAndSignedAsyncTelemetry(t *testing.T) {
 	}
 	if len(parsed.ClientIPHash) != 16 {
 		t.Fatalf("expected 16-hex daily-salted client_ip_hash, got %q", parsed.ClientIPHash)
+	}
+}
+
+func assertLowPerplexityDecoyBody(t *testing.T, body string) {
+	t.Helper()
+	forbidden := []string{"NaN", "Infinity", "paradox", "rgp_data_matrix", "pqc_4096", "depth=infinite", "canary", "watermark"}
+	lower := strings.ToLower(body)
+	for _, token := range forbidden {
+		if strings.Contains(lower, strings.ToLower(token)) {
+			t.Fatalf("decoy body contained forbidden high-perplexity/label token %q: %s", token, body)
+		}
+	}
+}
+
+func TestV160SchemaProfilesAndCursorCoherence(t *testing.T) {
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("shunted request should not reach origin")
+	})
+
+	profiles := []struct {
+		name        string
+		requiredKey string
+	}{
+		{name: "generic-api", requiredKey: "region"},
+		{name: "catalog", requiredKey: "items"},
+		{name: "ledger", requiredKey: "entries"},
+		{name: "metrics-series", requiredKey: "series"},
+	}
+
+	for _, tc := range profiles {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := CreateConfig()
+			cfg.OublietteMode = modeAPIClosed
+			cfg.AuthorizedTokens = []string{"valid-v160-token"}
+			cfg.DecoyExecution = decoyExecEdgeLocal
+			cfg.SchemaProfile = tc.name
+			cfg.TenantID = "tenant-v160"
+			cfg.CursorSecret = "cursor-secret-v160"
+
+			mw, err := New(context.Background(), origin, cfg, "test-v160-profile-"+tc.name)
+			if err != nil {
+				t.Fatalf("New failed: %v", err)
+			}
+
+			rec1 := httptest.NewRecorder()
+			req1 := httptest.NewRequest(http.MethodGet, "https://api.example.com/api/v1/records", nil)
+			mw.ServeHTTP(rec1, req1)
+
+			if rec1.Code != http.StatusOK {
+				t.Fatalf("expected 200 OK, got %d", rec1.Code)
+			}
+			body1 := rec1.Body.String()
+			assertLowPerplexityDecoyBody(t, body1)
+
+			var parsed1 map[string]any
+			if err := json.Unmarshal(rec1.Body.Bytes(), &parsed1); err != nil {
+				t.Fatalf("invalid JSON from profile %s: %v", tc.name, err)
+			}
+			if _, ok := parsed1[tc.requiredKey]; !ok {
+				t.Fatalf("expected key %q in profile %s payload: %s", tc.requiredKey, tc.name, body1)
+			}
+
+			var cursor string
+			if pag, ok := parsed1["pagination"].(map[string]any); ok {
+				if tok, ok := pag["next_page_token"].(string); ok {
+					cursor = tok
+				}
+			} else if tok, ok := parsed1["next_cursor"].(string); ok {
+				cursor = tok
+			} else if tok, ok := parsed1["shard_cursor"].(string); ok {
+				cursor = tok
+			} else if tok, ok := parsed1["continuation_token"].(string); ok {
+				cursor = tok
+			}
+			if cursor == "" {
+				t.Fatalf("expected cursor token in profile %s response: %s", tc.name, body1)
+			}
+
+			rec2 := httptest.NewRecorder()
+			req2 := httptest.NewRequest(http.MethodGet, "https://api.example.com/api/v1/records?cursor="+url.QueryEscape(cursor), nil)
+			mw.ServeHTTP(rec2, req2)
+			if rec2.Code != http.StatusOK {
+				t.Fatalf("expected 200 OK on page 2, got %d", rec2.Code)
+			}
+			assertLowPerplexityDecoyBody(t, rec2.Body.String())
+			var parsed2 map[string]any
+			if err := json.Unmarshal(rec2.Body.Bytes(), &parsed2); err != nil {
+				t.Fatalf("invalid JSON on page 2 for profile %s: %v", tc.name, err)
+			}
+			var cursor2 string
+			if pag, ok := parsed2["pagination"].(map[string]any); ok {
+				if p, ok := pag["page"].(float64); !ok || int(p) != 2 {
+					t.Fatalf("expected pagination.page=2 on cursor hop, got %v", pag["page"])
+				}
+				if tok, ok := pag["next_page_token"].(string); ok {
+					cursor2 = tok
+				}
+			} else if tok, ok := parsed2["next_cursor"].(string); ok {
+				cursor2 = tok
+			} else if tok, ok := parsed2["shard_cursor"].(string); ok {
+				cursor2 = tok
+			} else if tok, ok := parsed2["continuation_token"].(string); ok {
+				cursor2 = tok
+			}
+			decoded2, ok := decodeCursor(cfg.CursorSecret, cursor2)
+			if !ok || decoded2.Page != 2 {
+				t.Fatalf("expected decoded page 2 cursor on hop 2, got ok=%v page=%d", ok, decoded2.Page)
+			}
+		})
+	}
+}
+
+func TestV160CanaryProvenanceRoundTripAndZeroFalsePositives(t *testing.T) {
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("shunted request should not reach origin")
+	})
+
+	t.Run("explicit_canary_secret_round_trip", func(t *testing.T) {
+		cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
+		cfg.AuthorizedTokens = []string{"valid-v160-token"}
+		cfg.DecoyExecution = decoyExecEdgeLocal
+		cfg.SchemaProfile = "catalog"
+		cfg.TenantID = "tenant-canary-01"
+		cfg.CanarySecret = "explicit-canary-secret-123"
+		cfg.CursorSecret = "cursor-secret-xyz"
+
+		mw, err := New(context.Background(), origin, cfg, "test-canary-explicit")
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://api.example.com/api/v1/catalog", nil)
+		mw.ServeHTTP(rec, req)
+
+		body := rec.Body.String()
+		matches := VerifyCanary("explicit-canary-secret-123", "tenant-canary-01", body)
+		if len(matches) != 1 {
+			t.Fatalf("expected exactly 1 verified provenance ID, got %v in body: %s", matches, body)
+		}
+		if !strings.HasPrefix(matches[0], "ar_") && !strings.HasPrefix(matches[0], "tc_") {
+			t.Fatalf("unexpected provenance ID prefix: %q", matches[0])
+		}
+		if wrongSecret := VerifyCanary("wrong-secret", "tenant-canary-01", body); len(wrongSecret) != 0 {
+			t.Fatalf("expected 0 matches for wrong secret, got %v", wrongSecret)
+		}
+		if wrongTenant := VerifyCanary("explicit-canary-secret-123", "other-tenant", body); len(wrongTenant) != 0 {
+			t.Fatalf("expected 0 matches for wrong tenant, got %v", wrongTenant)
+		}
+	})
+
+	t.Run("fallback_to_cursor_secret_domain_separated", func(t *testing.T) {
+		t.Setenv("OUBLIETTE_CURSOR_SECRET", "shared-cursor-secret-abc")
+		cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
+		cfg.AuthorizedTokens = []string{"valid-v160-token"}
+		cfg.DecoyExecution = decoyExecEdgeLocal
+		cfg.SchemaProfile = "ledger"
+		cfg.TenantID = "tenant-canary-02"
+
+		mw, err := New(context.Background(), origin, cfg, "test-canary-fallback")
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://api.example.com/api/v1/ledger", nil)
+		mw.ServeHTTP(rec, req)
+
+		matches := VerifyCanary("shared-cursor-secret-abc", "tenant-canary-02", rec.Body.String())
+		if len(matches) != 1 {
+			t.Fatalf("expected 1 verified provenance ID via OUBLIETTE_CURSOR_SECRET fallback, got %v", matches)
+		}
+	})
+
+	t.Run("canary_disabled_omits_provenance_id", func(t *testing.T) {
+		cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
+		cfg.AuthorizedTokens = []string{"valid-v160-token"}
+		cfg.DecoyExecution = decoyExecEdgeLocal
+		cfg.SchemaProfile = "catalog"
+		cfg.TenantID = "tenant-canary-03"
+		cfg.CanarySecret = "secret-disabled-test"
+		cfg.CanaryEnabled = boolPtr(false)
+
+		mw, err := New(context.Background(), origin, cfg, "test-canary-disabled")
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://api.example.com/api/v1/catalog", nil)
+		mw.ServeHTTP(rec, req)
+
+		body := rec.Body.String()
+		if matches := VerifyCanary("secret-disabled-test", "tenant-canary-03", body); len(matches) != 0 {
+			t.Fatalf("expected 0 provenance IDs when CanaryEnabled=false, got %v", matches)
+		}
+		if strings.Contains(body, "acct_ref") || strings.Contains(body, "trace_code") {
+			t.Fatalf("expected acct_ref/trace_code omitted when CanaryEnabled=false: %s", body)
+		}
+	})
+
+	t.Run("zero_false_positives_on_clean_json", func(t *testing.T) {
+		cleanSamples := []string{
+			`{"status":"ok","request_id":"req_0123456789ab","records":[{"id":"rec_a1b2c3d4_001","checksum":"sha256:0123456789abcdef"}]}`,
+			`{"acct_ref":"ar_0123456789abcdef01234567","trace_code":"tc_fedcba9876543210fedcba98","note":"synthetic unauthenticated lookalike"}`,
+			`{"items":[{"sku":"SKU-CAT-001","title":"Regional Data Feed","currency":"GBP","amount_minor":4200}]}`,
+		}
+		for _, sample := range cleanSamples {
+			if matches := VerifyCanary("explicit-canary-secret-123", "tenant-canary-01", sample); len(matches) != 0 {
+				t.Fatalf("expected 0 false positives on clean JSON %s, got %v", sample, matches)
+			}
+		}
+	})
+}
+
+func TestV160RemoteSchemaProfileHeader(t *testing.T) {
+	var capturedProfile string
+	sandbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedProfile = r.Header.Get("X-SiSu-Schema-Profile")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok","records":[]}`))
+	}))
+	defer sandbox.Close()
+
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("shunted request should not reach origin")
+	})
+
+	cfg := CreateConfig()
+	cfg.OublietteMode = modeAPIClosed
+	cfg.AuthorizedTokens = []string{"valid-v160-token"}
+	cfg.DecoyExecution = decoyExecRemote
+	cfg.SchemaProfile = "ledger"
+	cfg.SandboxURL = sandbox.URL
+
+	mw, err := New(context.Background(), origin, cfg, "test-remote-schema-profile")
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "https://api.example.com/api/v1/ledger", nil)
+	mw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", rec.Code)
+	}
+	if capturedProfile != "ledger" {
+		t.Fatalf("expected X-SiSu-Schema-Profile=ledger on remote SANDBOX_URL subrequest, got %q", capturedProfile)
 	}
 }

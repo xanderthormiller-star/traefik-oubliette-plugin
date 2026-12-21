@@ -1,6 +1,12 @@
-# Traefik Oubliette Edge Shunt Plugin (`v1.5.0`)
+# Traefik Oubliette Edge Shunt Plugin (`v1.6.0`)
 
 A Yaegi-compatible Traefik v3 HTTP middleware plugin implementing **Oubliette** Layer-0 / Layer-1 edge authentication and silent tar-pit shunting (stdlib-only, zero `unsafe` or `syscall`). Approved agents pass through to your upstream origin with `X-Oubliette-Layer: Layer-0-Production` (stripped on egress), while unauthenticated or rogue agents receive an ordinary `200 OK` and are diverted to a tar pit they cannot escape.
+
+## What's New in v1.6.0
+
+- **Schema-Profiled Edge-Local Decoys (`SchemaProfile`)**: Added `schemaProfile` (`OUBLIETTE_SCHEMA_PROFILE`, default `"generic-api"`, plus `"catalog"`, `"ledger"`, and `"metrics-series"`) to generate fluent, schema-valid, low-perplexity JSON decoys tailored to your API domain with coherent `?cursor=<base64url-hmac>` pagination.
+- **Synthetic Provenance IDs & `VerifyCanary`**: Edge-local decoys embed one format-valid, HMAC-SHA256-authenticated provenance ID (`acct_ref` / `trace_code`) bound to your tenant ID and secret (`canarySecret` or `OUBLIETTE_CURSOR_SECRET` with `"oubliette-canary-v1:"` domain separation). Controlled via `canaryEnabled` (`OUBLIETTE_CANARY_ENABLED`, default `true`).
+- **Remote Schema Profile Forwarding**: When `decoyExecution` is `"remote"`, Oubliette forwards `X-SiSu-Schema-Profile: <profile>` on `SANDBOX_URL` subrequests.
 
 ## What's New in v1.5.0
 
@@ -29,7 +35,7 @@ experimental:
   plugins:
     oubliette:
       moduleName: github.com/xanderthormiller-star/traefik-oubliette-plugin
-      version: v1.5.0
+      version: v1.6.0
 ```
 
 ## Docker Compose (Dynamic Config)
@@ -43,7 +49,7 @@ services:
       - "--providers.file.filename=/etc/traefik/dynamic.yml"
       - "--entrypoints.web.address=:80"
       - "--experimental.plugins.oubliette.moduleName=github.com/xanderthormiller-star/traefik-oubliette-plugin"
-      - "--experimental.plugins.oubliette.version=v1.5.0"
+      - "--experimental.plugins.oubliette.version=v1.6.0"
     ports:
       - "80:80"
     volumes:
@@ -73,6 +79,8 @@ http:
         oubliette:
           oublietteMode: "api-closed"
           decoyExecution: "edge-local"
+          schemaProfile: "generic-api"
+          canaryEnabled: true
           edgeMaxShuntRPS: 100
           authorizedTokens:
             - "${AUTHORIZED_TOKENS}"
@@ -132,6 +140,9 @@ Cloudflare **AI Labyrinth** is an HTML link-graph honeypot designed to trap web 
 | `auth401Paths` | `AUTH_401_PATHS` | `[]` | Non-lure paths returning `401` when `Authorization` is missing |
 | `auth401OnExpired` | — | `true` | Return `401 Unauthorized` on expired/malformed tokens on non-lure paths |
 | `decoyExecution` | `DECOY_EXECUTION` | `"edge-local"` | `"edge-local"` (O(1) local decoys) or `"remote"` (`SANDBOX_URL` proxy) |
+| `schemaProfile` | `OUBLIETTE_SCHEMA_PROFILE` | `"generic-api"` | `"generic-api"`, `"catalog"`, `"ledger"`, or `"metrics-series"` |
+| `canaryEnabled` | `OUBLIETTE_CANARY_ENABLED` | `true` | Embed one HMAC-signed synthetic provenance ID (`acct_ref` / `trace_code`) per decoy |
+| `canarySecret` | `OUBLIETTE_CANARY_SECRET` | `OUBLIETTE_CURSOR_SECRET` | Signing secret for provenance IDs (domain-separated with `"oubliette-canary-v1:"`) |
 | `edgeMaxShuntRPS` | `EDGE_MAX_SHUNT_RPS` | `100` | Token-bucket rate limit (requests/sec) for shunted traffic |
 | `tenantID` / `tenantKey` | `SISU_TENANT_ID`, `SISU_TENANT_KEY` | `""` | Tenant identifier for signed telemetry and sandbox headers |
 | `ingestSecret` | `SISU_INGEST_SECRET` | `""` | HMAC-SHA256 signing secret for async telemetry (`X-SiSu-Signature`) |
@@ -141,6 +152,19 @@ Cloudflare **AI Labyrinth** is an HTML link-graph honeypot designed to trap web 
 | `originURL` | `ORIGIN_URL` | `""` | Verified Layer-0 origin URL for Architecture 1 Access headers |
 | `cfAccessClientId` | `CF_ACCESS_CLIENT_ID` | `""` | Uppercase-only Cloudflare Access Service Token Client ID |
 | `cfAccessClientSecret` | `CF_ACCESS_CLIENT_SECRET` | `""` | Uppercase-only Cloudflare Access Service Token Client Secret |
+
+## Canary Verifier Usage
+
+Use the exported `VerifyCanary(secret, tenantID, text string) []string` helper in Go unit tests or offline forensic pipelines to detect and verify synthetic provenance IDs (`acct_ref` / `trace_code`) from captured decoy responses or model outputs:
+
+```go
+matches := traefik_oubliette_plugin.VerifyCanary(
+    os.Getenv("OUBLIETTE_CANARY_SECRET"), // or OUBLIETTE_CURSOR_SECRET if canarySecret is unset
+    os.Getenv("SISU_TENANT_ID"),
+    capturedResponseText,
+)
+// matches contains verified provenance IDs (e.g. "ar_..."), or nil on clean text.
+```
 
 ## Live GUI Dashboard & Quota
 
@@ -160,4 +184,4 @@ go vet ./... && go test -race -v ./...
 
 ## Support & Contact
 
-For feedback, suggestions, and help, please email [XanderThor@sisuworldwide.com](mailto:XanderThor@sisuworldwide.com).
+For any comments, suggestions or help, please email xanderthor@sisuworldwide.com

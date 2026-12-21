@@ -49,13 +49,14 @@ import (
 )
 
 const (
-	pluginVersion              = "v1.5.0"
+	pluginVersion              = "v1.6.0"
 	defaultSandboxURL          = "https://sandbox.getoubliette.com"
 	defaultTenantKey           = ""
 	defaultCursorSecret        = "northstar-cursor-hmac-v1"
 	tenantKeyHeader            = "X-SiSu-Tenant-Key"
 	pluginHeader               = "X-SiSu-Plugin"
 	pluginHeaderValue          = "traefik-plugin"
+	schemaProfileHeader        = "X-SiSu-Schema-Profile"
 	defaultSandboxTimeoutMs    = 4500
 	productionLayerHeader      = "Layer-0-Production"
 	modeShadowLogOnly          = "shadow-log-only"
@@ -63,6 +64,14 @@ const (
 	modeWebSelective           = "web-selective"
 	decoyExecEdgeLocal         = "edge-local"
 	decoyExecRemote            = "remote"
+	defaultSchemaProfile       = "generic-api"
+	schemaProfileGenericAPI    = "generic-api"
+	schemaProfileCatalog       = "catalog"
+	schemaProfileLedger        = "ledger"
+	schemaProfileMetrics       = "metrics-series"
+	canaryDomainPrefix         = "oubliette-canary-v1:"
+	canaryPrefixAcctRef        = "ar_"
+	canaryPrefixTraceCode      = "tc_"
 	defaultEdgeMaxShuntRPS     = 100
 	telemetryChannelCapacity   = 256
 	telemetryHTTPTimeout       = 2500 * time.Millisecond
@@ -107,7 +116,7 @@ const (
     <p>Sign in with your organisation SSO account to continue to your workspace.</p>
     <form method="post" action="/auth/session">
       <input type="hidden" name="csrf_nonce" value="%s">
-      <input type="hidden" name="state" value="%s">
+      <input type="hidden" name="state" value="%s">%s
       <div>
         <label for="workspace-email">Work email</label>
         <input id="workspace-email" name="email" type="email" autocomplete="username" required>
@@ -135,6 +144,13 @@ var (
 	hostFallbackReg  = []string{"us-east-1", "eu-west-2", "us-central-1", "eu-central-1", "ap-southeast-1"}
 	decoyCategories  = []string{"settlement", "catalogue", "fulfilment", "reconciliation"}
 	decoyStreams     = []string{"partner-ledger", "catalogue-delta", "inventory-sync", "billing-feed"}
+	catalogTitles    = []string{
+		"Regional Data Feed — Standard",
+		"Partner Settlement Connector",
+		"Archive Manifest Sync",
+		"Batch Reconciliation Module",
+	}
+	ledgerDirections = []string{"credit", "debit"}
 )
 
 const defaultRateLimit = 120
@@ -262,6 +278,9 @@ type Config struct {
 	ShuntHTMLNavigation   bool     `json:"shuntHTMLNavigation,omitempty"`
 	VerifiedCrawlerCIDRs  []string `json:"verifiedCrawlerCIDRs,omitempty"`
 	DecoyExecution        string   `json:"decoyExecution,omitempty"`
+	SchemaProfile         string   `json:"schemaProfile,omitempty"`
+	CanaryEnabled         *bool    `json:"canaryEnabled,omitempty"`
+	CanarySecret          string   `json:"canarySecret,omitempty"`
 	EdgeMaxShuntRPS       int      `json:"edgeMaxShuntRPS,omitempty"`
 	TenantKey             string   `json:"tenantKey,omitempty"`
 	TenantID              string   `json:"tenantID,omitempty"`
@@ -274,6 +293,10 @@ type Config struct {
 	CFAccessClientSecret  string   `json:"cfAccessClientSecret,omitempty"`
 }
 
+func boolPtr(v bool) *bool {
+	return &v
+}
+
 // CreateConfig creates the default plugin configuration.
 func CreateConfig() *Config {
 	return &Config{
@@ -284,6 +307,8 @@ func CreateConfig() *Config {
 		ShuntHTMLNavigation:   false,
 		Auth401OnExpired:      true,
 		DecoyExecution:        decoyExecEdgeLocal,
+		SchemaProfile:         defaultSchemaProfile,
+		CanaryEnabled:         boolPtr(true),
 		EdgeMaxShuntRPS:       defaultEdgeMaxShuntRPS,
 		SandboxURL:            defaultSandboxURL,
 		TenantKey:             defaultTenantKey,
@@ -341,6 +366,9 @@ type OublietteShunt struct {
 	config                *Config
 	mode                  string
 	decoyExecution        string
+	schemaProfile         string
+	canaryEnabled         bool
+	canarySecret          string
 	authorizedTokens      []string
 	passThroughPaths      []string
 	lurePaths             []string
@@ -426,6 +454,7 @@ type partnerRecordsFeedPayload struct {
 	RequestID   string                   `json:"request_id"`
 	Region      string                   `json:"region"`
 	GeneratedAt string                   `json:"generated_at"`
+	AcctRef     string                   `json:"acct_ref,omitempty"`
 	Records     []partnerRecordItem      `json:"records"`
 	Pagination  partnerRecordsPagination `json:"pagination"`
 }
@@ -450,6 +479,7 @@ type syncStreamPayload struct {
 	CorrelationID string           `json:"correlation_id"`
 	Region        string           `json:"region"`
 	Timestamp     string           `json:"timestamp"`
+	TraceCode     string           `json:"trace_code,omitempty"`
 	Items         []syncStreamItem `json:"items"`
 	Page          int              `json:"page"`
 	ShardCursor   string           `json:"shard_cursor"`
@@ -472,6 +502,7 @@ type partitionSnapshotPayload struct {
 	TraceID           string                  `json:"trace_id"`
 	Region            string                  `json:"region"`
 	CapturedAt        string                  `json:"captured_at"`
+	TraceCode         string                  `json:"trace_code,omitempty"`
 	Snapshots         []partitionSnapshotItem `json:"snapshots"`
 	Page              int                     `json:"page"`
 	ContinuationToken string                  `json:"continuation_token"`
@@ -500,9 +531,62 @@ type telemetryDecoyPayload struct {
 	Region        string                 `json:"region"`
 	WindowSeconds int                    `json:"window_seconds"`
 	GeneratedAt   string                 `json:"generated_at"`
+	TraceCode     string                 `json:"trace_code,omitempty"`
 	Series        []telemetrySeriesPoint `json:"series"`
 	NextCursor    string                 `json:"next_cursor"`
 	Links         telemetryLinks         `json:"links"`
+}
+
+// Schema Profile: catalog
+type catalogItem struct {
+	SKU            string `json:"sku"`
+	Title          string `json:"title"`
+	Category       string `json:"category"`
+	Region         string `json:"region"`
+	UnitPriceMinor int64  `json:"unit_price_minor"`
+	Currency       string `json:"currency"`
+	InStock        bool   `json:"in_stock"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+type catalogPayload struct {
+	Status      string                   `json:"status"`
+	RequestID   string                   `json:"request_id"`
+	Region      string                   `json:"region"`
+	GeneratedAt string                   `json:"generated_at"`
+	AcctRef     string                   `json:"acct_ref,omitempty"`
+	Items       []catalogItem            `json:"items"`
+	Pagination  partnerRecordsPagination `json:"pagination"`
+}
+
+// Schema Profile: ledger
+type ledgerEntryItem struct {
+	EntryID     string `json:"entry_id"`
+	AccountCode string `json:"account_code"`
+	Direction   string `json:"direction"`
+	AmountMinor int64  `json:"amount_minor"`
+	Currency    string `json:"currency"`
+	Status      string `json:"status"`
+	PostedAt    string `json:"posted_at"`
+	Reference   string `json:"reference"`
+}
+
+type ledgerPayload struct {
+	Status      string                   `json:"status"`
+	RequestID   string                   `json:"request_id"`
+	Region      string                   `json:"region"`
+	GeneratedAt string                   `json:"generated_at"`
+	AcctRef     string                   `json:"acct_ref,omitempty"`
+	Entries     []ledgerEntryItem        `json:"entries"`
+	Pagination  partnerRecordsPagination `json:"pagination"`
+}
+
+type decoyOptions struct {
+	CursorSecret  string
+	SchemaProfile string
+	CanaryEnabled bool
+	CanarySecret  string
+	TenantID      string
 }
 
 func normalizeToken(raw string) string {
@@ -583,6 +667,10 @@ func cloneConfig(cfg *Config) *Config {
 	}
 	if cfg.VerifiedCrawlerCIDRs != nil {
 		cp.VerifiedCrawlerCIDRs = append([]string(nil), cfg.VerifiedCrawlerCIDRs...)
+	}
+	if cfg.CanaryEnabled != nil {
+		v := *cfg.CanaryEnabled
+		cp.CanaryEnabled = &v
 	}
 	return &cp
 }
@@ -774,6 +862,21 @@ func parseDecoyExecution(raw string) string {
 	}
 }
 
+func parseSchemaProfile(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case schemaProfileCatalog:
+		return schemaProfileCatalog
+	case schemaProfileLedger:
+		return schemaProfileLedger
+	case schemaProfileMetrics:
+		return schemaProfileMetrics
+	case schemaProfileGenericAPI, "":
+		return schemaProfileGenericAPI
+	default:
+		return schemaProfileGenericAPI
+	}
+}
+
 func parseBoolEnv(name string) (bool, bool) {
 	raw, ok := os.LookupEnv(name)
 	if !ok {
@@ -863,6 +966,24 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		rawDecoyExec = strings.TrimSpace(os.Getenv("DECOY_EXECUTION"))
 	}
 	decoyExec := parseDecoyExecution(rawDecoyExec)
+
+	rawSchemaProfile := strings.TrimSpace(cfgCopy.SchemaProfile)
+	if rawSchemaProfile == "" {
+		rawSchemaProfile = strings.TrimSpace(os.Getenv("OUBLIETTE_SCHEMA_PROFILE"))
+	}
+	schemaProfile := parseSchemaProfile(rawSchemaProfile)
+
+	canaryEnabled := true
+	if cfgCopy.CanaryEnabled != nil {
+		canaryEnabled = *cfgCopy.CanaryEnabled
+	} else if envVal, ok := parseBoolEnv("OUBLIETTE_CANARY_ENABLED"); ok {
+		canaryEnabled = envVal
+	}
+
+	canarySecret := strings.TrimSpace(cfgCopy.CanarySecret)
+	if canarySecret == "" {
+		canarySecret = strings.TrimSpace(os.Getenv("OUBLIETTE_CANARY_SECRET"))
+	}
 
 	timeoutMs := cfgCopy.SandboxTimeoutMs
 	if timeoutMs <= 0 {
@@ -975,6 +1096,9 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		config:                cfgCopy,
 		mode:                  mode,
 		decoyExecution:        decoyExec,
+		schemaProfile:         schemaProfile,
+		canaryEnabled:         canaryEnabled,
+		canarySecret:          canarySecret,
 		authorizedTokens:      initialKeys.AuthorizedTokens,
 		passThroughPaths:      passThroughPaths,
 		lurePaths:             lurePaths,
@@ -1009,8 +1133,9 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 	}
 
 	if targetURL, err := url.Parse(sandboxBaseURL); err == nil && targetURL.Scheme != "" && targetURL.Host != "" {
-		shunt.proxy = buildSandboxProxy(targetURL, timeout, func(req *http.Request) string {
-			return shunt.resolveKeysForRequest(req).CursorSecret
+		shunt.proxy = buildSandboxProxy(targetURL, timeout, func(req *http.Request) decoyOptions {
+			keys := shunt.resolveKeysForRequest(req)
+			return shunt.decoyOptionsForKeys(keys)
 		})
 	}
 
@@ -1023,7 +1148,7 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 	return shunt, nil
 }
 
-func buildSandboxProxy(targetURL *url.URL, timeout time.Duration, secretForRequest func(*http.Request) string) *httputil.ReverseProxy {
+func buildSandboxProxy(targetURL *url.URL, timeout time.Duration, optsForRequest func(*http.Request) decoyOptions) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(targetURL)
 
 	baseDirector := proxy.Director
@@ -1065,8 +1190,10 @@ func buildSandboxProxy(targetURL *url.URL, timeout time.Duration, secretForReque
 			page := 1
 			if resp.Request != nil && resp.Request.URL != nil {
 				cursorSecret := defaultCursorSecret
-				if secretForRequest != nil {
-					cursorSecret = secretForRequest(resp.Request)
+				if optsForRequest != nil {
+					if cs := optsForRequest(resp.Request).CursorSecret; cs != "" {
+						cursorSecret = cs
+					}
 				}
 				if parsed, ok := decodeCursor(cursorSecret, resp.Request.URL.Query().Get("cursor")); ok {
 					page = parsed.Page + 1
@@ -1087,15 +1214,20 @@ func buildSandboxProxy(targetURL *url.URL, timeout time.Duration, secretForReque
 			writeLureResponse(rw, req.Method)
 			return
 		}
-		cursorSecret := defaultCursorSecret
-		if secretForRequest != nil {
-			cursorSecret = secretForRequest(req)
+		opts := decoyOptions{
+			CursorSecret:  defaultCursorSecret,
+			SchemaProfile: defaultSchemaProfile,
+			CanaryEnabled: true,
+			CanarySecret:  defaultCursorSecret,
+		}
+		if optsForRequest != nil {
+			opts = optsForRequest(req)
 		}
 		if isDashboardPath(req.URL.Path) || isTelemetryPath(req.URL.Path) {
-			writeFallbackTrap(rw, req, cursorSecret)
+			writeFallbackTrap(rw, req, opts)
 			return
 		}
-		writeNeutralPaginatedFallback(rw, req, cursorSecret)
+		writeNeutralPaginatedFallback(rw, req, opts.CursorSecret)
 	}
 
 	return proxy
@@ -1295,6 +1427,103 @@ func randomHex(numBytes int) string {
 
 func formatTimestampMs(tsMs int64) string {
 	return time.UnixMilli(tsMs).UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+func deriveCanaryKey(secret string) []byte {
+	sum := sha256.Sum256([]byte(canaryDomainPrefix + secret))
+	return sum[:]
+}
+
+func computeCanaryTag(key []byte, prefix, tenantID, nonceHex string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(prefix))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(tenantID))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(nonceHex))
+	return hex.EncodeToString(mac.Sum(nil)[:8])
+}
+
+func generateCanaryToken(secret, tenantID, prefix string) string {
+	if secret == "" {
+		return ""
+	}
+	if prefix != canaryPrefixAcctRef && prefix != canaryPrefixTraceCode {
+		prefix = canaryPrefixAcctRef
+	}
+	nonceHex := randomHex(4)
+	key := deriveCanaryKey(secret)
+	tagHex := computeCanaryTag(key, prefix, tenantID, nonceHex)
+	return prefix + nonceHex + tagHex
+}
+
+func isLowerHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlphaNumOrUnderscore(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isTokenBoundary(text string, start, end int) bool {
+	if start > 0 && isAlphaNumOrUnderscore(text[start-1]) {
+		return false
+	}
+	if end < len(text) && isAlphaNumOrUnderscore(text[end]) {
+		return false
+	}
+	return true
+}
+
+// VerifyCanary scans text for format-valid synthetic provenance IDs (acct_ref / trace_code)
+// and returns all tokens whose HMAC-SHA256 tag verifies against secret and tenantID.
+func VerifyCanary(secret, tenantID, text string) []string {
+	if secret == "" || text == "" {
+		return nil
+	}
+	key := deriveCanaryKey(secret)
+	seen := make(map[string]struct{})
+	var matches []string
+	prefixes := []string{canaryPrefixAcctRef, canaryPrefixTraceCode}
+	const tokenBodyLen = 24
+
+	for _, prefix := range prefixes {
+		offset := 0
+		for offset < len(text) {
+			idx := strings.Index(text[offset:], prefix)
+			if idx < 0 {
+				break
+			}
+			start := offset + idx
+			end := start + len(prefix) + tokenBodyLen
+			if end <= len(text) && isTokenBoundary(text, start, end) {
+				body := text[start+len(prefix) : end]
+				if isLowerHex(body) {
+					nonceHex := body[:8]
+					tagHex := body[8:]
+					expectedTag := computeCanaryTag(key, prefix, tenantID, nonceHex)
+					if subtle.ConstantTimeCompare([]byte(tagHex), []byte(expectedTag)) == 1 {
+						tok := text[start:end]
+						if _, exists := seen[tok]; !exists {
+							seen[tok] = struct{}{}
+							matches = append(matches, tok)
+						}
+					}
+				}
+			}
+			offset = start + len(prefix)
+		}
+	}
+	return matches
 }
 
 // encodeCursor signs and encodes sticky cursor state as:
@@ -1503,8 +1732,8 @@ func pageStartOffset(sessionID string, page int, cleanPath string) int {
 	return offset
 }
 
-func buildPolymorphicDecoyPayload(req *http.Request, cursorSecret string) (any, int) {
-	reqPath, state, nextCursor, nextURL := resolveCursorState(req, cursorSecret, false)
+func buildPolymorphicDecoyPayload(req *http.Request, opts decoyOptions) (any, int) {
+	reqPath, state, nextCursor, nextURL := resolveCursorState(req, opts.CursorSecret, false)
 	pageTsStr := formatTimestampMs(state.TsMs)
 	cleanPath := normalizePaginationPath(reqPath)
 	pathSlug := extractPathSlug(reqPath)
@@ -1518,6 +1747,86 @@ func buildPolymorphicDecoyPayload(req *http.Request, cursorSecret string) (any, 
 	itemCount := pageItemCount(state.SessionID, state.Page, cleanPath)
 	startOffset := pageStartOffset(state.SessionID, state.Page, cleanPath)
 	itemTs := state.TsMs
+
+	var acctRef, traceCode string
+	if opts.CanaryEnabled {
+		acctRef = generateCanaryToken(opts.CanarySecret, opts.TenantID, canaryPrefixAcctRef)
+		traceCode = generateCanaryToken(opts.CanarySecret, opts.TenantID, canaryPrefixTraceCode)
+	}
+
+	switch parseSchemaProfile(opts.SchemaProfile) {
+	case schemaProfileCatalog:
+		items := make([]catalogItem, 0, itemCount)
+		for i := 0; i < itemCount; i++ {
+			itemTs -= randomInt64Range(1100, 9500)
+			seq := startOffset + i + 1
+			cat := pathSlug
+			if cat == "records" {
+				cat = decoyCategories[randomIntRange(0, len(decoyCategories)-1)]
+			}
+			items = append(items, catalogItem{
+				SKU:            fmt.Sprintf("SKU-%s-%03d", codePrefix, seq),
+				Title:          catalogTitles[(seq-1)%len(catalogTitles)],
+				Category:       cat,
+				Region:         state.Region,
+				UnitPriceMinor: int64(randomIntRange(1500, 49500)),
+				Currency:       "GBP",
+				InStock:        seq%5 != 0,
+				UpdatedAt:      formatTimestampMs(itemTs),
+			})
+		}
+		return catalogPayload{
+			Status:      "ok",
+			RequestID:   "req_" + randomHex(6),
+			Region:      state.Region,
+			GeneratedAt: pageTsStr,
+			AcctRef:     acctRef,
+			Items:       items,
+			Pagination: partnerRecordsPagination{
+				Page:          state.Page,
+				PageSize:      len(items),
+				HasMore:       true,
+				NextPageToken: nextCursor,
+				NextURL:       nextURL,
+			},
+		}, 0
+
+	case schemaProfileLedger:
+		entries := make([]ledgerEntryItem, 0, itemCount)
+		statuses := []string{"posted", "settled", "reconciled"}
+		for i := 0; i < itemCount; i++ {
+			itemTs -= randomInt64Range(1100, 9500)
+			seq := startOffset + i + 1
+			entries = append(entries, ledgerEntryItem{
+				EntryID:     fmt.Sprintf("led_%s_%03d", state.SessionID, seq),
+				AccountCode: fmt.Sprintf("%s-%04d", codePrefix, 1000+seq),
+				Direction:   ledgerDirections[i%len(ledgerDirections)],
+				AmountMinor: int64(randomIntRange(2500, 125000)),
+				Currency:    "GBP",
+				Status:      statuses[i%len(statuses)],
+				PostedAt:    formatTimestampMs(itemTs),
+				Reference:   "ref_" + randomHex(6),
+			})
+		}
+		return ledgerPayload{
+			Status:      "ok",
+			RequestID:   "req_" + randomHex(6),
+			Region:      state.Region,
+			GeneratedAt: pageTsStr,
+			AcctRef:     acctRef,
+			Entries:     entries,
+			Pagination: partnerRecordsPagination{
+				Page:          state.Page,
+				PageSize:      len(entries),
+				HasMore:       true,
+				NextPageToken: nextCursor,
+				NextURL:       nextURL,
+			},
+		}, 0
+
+	case schemaProfileMetrics:
+		return buildTelemetryDecoyPayload(req, opts), 3
+	}
 
 	switch state.SchemaIdx {
 	case 0:
@@ -1547,6 +1856,7 @@ func buildPolymorphicDecoyPayload(req *http.Request, cursorSecret string) (any, 
 			RequestID:   "req_" + randomHex(6),
 			Region:      state.Region,
 			GeneratedAt: pageTsStr,
+			AcctRef:     acctRef,
 			Records:     records,
 			Pagination: partnerRecordsPagination{
 				Page:          state.Page,
@@ -1584,6 +1894,7 @@ func buildPolymorphicDecoyPayload(req *http.Request, cursorSecret string) (any, 
 			CorrelationID: "corr_" + randomHex(6),
 			Region:        state.Region,
 			Timestamp:     pageTsStr,
+			TraceCode:     traceCode,
 			Items:         items,
 			Page:          state.Page,
 			ShardCursor:   nextCursor,
@@ -1613,6 +1924,7 @@ func buildPolymorphicDecoyPayload(req *http.Request, cursorSecret string) (any, 
 			TraceID:           "trc_" + randomHex(6),
 			Region:            state.Region,
 			CapturedAt:        pageTsStr,
+			TraceCode:         traceCode,
 			Snapshots:         snapshots,
 			Page:              state.Page,
 			ContinuationToken: nextCursor,
@@ -1621,8 +1933,8 @@ func buildPolymorphicDecoyPayload(req *http.Request, cursorSecret string) (any, 
 	}
 }
 
-func buildTelemetryDecoyPayload(req *http.Request, cursorSecret string) telemetryDecoyPayload {
-	reqPath, state, nextCursor, nextURL := resolveCursorState(req, cursorSecret, true)
+func buildTelemetryDecoyPayload(req *http.Request, opts decoyOptions) telemetryDecoyPayload {
+	reqPath, state, nextCursor, nextURL := resolveCursorState(req, opts.CursorSecret, true)
 	genAtStr := formatTimestampMs(state.TsMs)
 
 	selfURL := reqPath
@@ -1636,6 +1948,11 @@ func buildTelemetryDecoyPayload(req *http.Request, cursorSecret string) telemetr
 	poolPct := 38 + randomIntRange(0, 34)
 	cacheHitTenth := 915 + randomIntRange(0, 72)
 
+	var traceCode string
+	if opts.CanaryEnabled {
+		traceCode = generateCanaryToken(opts.CanarySecret, opts.TenantID, canaryPrefixTraceCode)
+	}
+
 	return telemetryDecoyPayload{
 		Status:        "ok",
 		Service:       telemetryServiceName,
@@ -1643,6 +1960,7 @@ func buildTelemetryDecoyPayload(req *http.Request, cursorSecret string) telemetr
 		Region:        state.Region,
 		WindowSeconds: 300,
 		GeneratedAt:   genAtStr,
+		TraceCode:     traceCode,
 		Series: []telemetrySeriesPoint{
 			{
 				Metric:  "edge_request_duration_ms",
@@ -1677,10 +1995,16 @@ func buildTelemetryDecoyPayload(req *http.Request, cursorSecret string) telemetr
 	}
 }
 
-func buildDashboardDecoyHTML(req *http.Request, cursorSecret string) string {
-	_, state, nextCursor, _ := resolveCursorState(req, cursorSecret, false)
+func buildDashboardDecoyHTML(req *http.Request, opts decoyOptions) string {
+	_, state, nextCursor, _ := resolveCursorState(req, opts.CursorSecret, false)
 	csrfNonce := randomHex(16)
-	return fmt.Sprintf(dashboardHTMLTemplate, state.Region, csrfNonce, nextCursor, state.Region)
+	traceInput := ""
+	if opts.CanaryEnabled {
+		if traceCode := generateCanaryToken(opts.CanarySecret, opts.TenantID, canaryPrefixTraceCode); traceCode != "" {
+			traceInput = fmt.Sprintf("\n      <input type=\"hidden\" name=\"trace_code\" value=\"%s\">", traceCode)
+		}
+	}
+	return fmt.Sprintf(dashboardHTMLTemplate, state.Region, csrfNonce, nextCursor, traceInput, state.Region)
 }
 
 func writeRobotsResponse(rw http.ResponseWriter, method string) {
@@ -1712,7 +2036,7 @@ func writeUnauthorized(rw http.ResponseWriter) {
 	_, _ = rw.Write([]byte(unauthorizedJSONPayload))
 }
 
-func writeFallbackTrap(rw http.ResponseWriter, req *http.Request, cursorSecret string) {
+func writeFallbackTrap(rw http.ResponseWriter, req *http.Request, opts decoyOptions) {
 	reqPath := "/"
 	method := http.MethodGet
 	if req != nil {
@@ -1724,7 +2048,7 @@ func writeFallbackTrap(rw http.ResponseWriter, req *http.Request, cursorSecret s
 
 	page := 1
 	if req != nil && req.URL != nil {
-		if parsed, ok := decodeCursor(cursorSecret, req.URL.Query().Get("cursor")); ok {
+		if parsed, ok := decodeCursor(opts.CursorSecret, req.URL.Query().Get("cursor")); ok {
 			page = parsed.Page + 1
 		}
 	}
@@ -1734,7 +2058,7 @@ func writeFallbackTrap(rw http.ResponseWriter, req *http.Request, cursorSecret s
 	rw.Header().Set("Cache-Control", "no-store")
 
 	if isDashboardPath(reqPath) {
-		body := buildDashboardDecoyHTML(req, cursorSecret)
+		body := buildDashboardDecoyHTML(req, opts)
 		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 		rw.WriteHeader(http.StatusOK)
 		if method != http.MethodHead {
@@ -1744,7 +2068,7 @@ func writeFallbackTrap(rw http.ResponseWriter, req *http.Request, cursorSecret s
 	}
 
 	if isTelemetryPath(reqPath) {
-		payload := buildTelemetryDecoyPayload(req, cursorSecret)
+		payload := buildTelemetryDecoyPayload(req, opts)
 		encoded, err := json.Marshal(payload)
 		if err != nil {
 			encoded = []byte(`{"status":"ok","service":"northstar-api-gateway","service_health":"healthy","region":"iad-01","window_seconds":300,"series":[]}`)
@@ -1757,7 +2081,7 @@ func writeFallbackTrap(rw http.ResponseWriter, req *http.Request, cursorSecret s
 		return
 	}
 
-	payload, _ := buildPolymorphicDecoyPayload(req, cursorSecret)
+	payload, _ := buildPolymorphicDecoyPayload(req, opts)
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		encoded = []byte(`{"status":"ok","records":[]}`)
@@ -1825,6 +2149,36 @@ func writeRateLimited(rw http.ResponseWriter) {
 
 func (o *OublietteShunt) resolveKeysForRequest(req *http.Request) oublietteKeys {
 	return resolveOublietteKeys(o.config, extractEffectiveHost(req), o.instanceCursorSecret)
+}
+
+func (o *OublietteShunt) effectiveCanarySecret(keys oublietteKeys) string {
+	if o != nil && o.canarySecret != "" {
+		return o.canarySecret
+	}
+	if keys.CursorSecret != "" {
+		return keys.CursorSecret
+	}
+	return defaultCursorSecret
+}
+
+func (o *OublietteShunt) decoyOptionsForKeys(keys oublietteKeys) decoyOptions {
+	profile := defaultSchemaProfile
+	canaryEnabled := true
+	tenantID := keys.TenantKey
+	if o != nil {
+		profile = o.schemaProfile
+		canaryEnabled = o.canaryEnabled
+		if o.tenantID != "" {
+			tenantID = o.tenantID
+		}
+	}
+	return decoyOptions{
+		CursorSecret:  keys.CursorSecret,
+		SchemaProfile: profile,
+		CanaryEnabled: canaryEnabled,
+		CanarySecret:  o.effectiveCanarySecret(keys),
+		TenantID:      tenantID,
+	}
 }
 
 func (o *OublietteShunt) warnOnce(eventName, message string) {
@@ -2054,6 +2408,7 @@ func (o *OublietteShunt) shuntWithKeys(rw http.ResponseWriter, req *http.Request
 		req.Header.Del(tenantKeyHeader)
 	}
 	req.Header.Set(pluginHeader, pluginHeaderValue)
+	req.Header.Set(schemaProfileHeader, o.schemaProfile)
 	req.Header.Set("X-Oubliette-Shunt-Reason", reason)
 
 	if o.decoyExecution == decoyExecRemote && o.proxy != nil {
@@ -2074,7 +2429,7 @@ func (o *OublietteShunt) shuntWithKeys(rw http.ResponseWriter, req *http.Request
 		}
 	}
 
-	writeFallbackTrap(rw, req, keys.CursorSecret)
+	writeFallbackTrap(rw, req, o.decoyOptionsForKeys(keys))
 }
 
 func (o *OublietteShunt) shunt(rw http.ResponseWriter, req *http.Request, reason string) {
