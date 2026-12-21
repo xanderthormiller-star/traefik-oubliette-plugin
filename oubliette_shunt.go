@@ -34,6 +34,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -41,6 +42,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -262,6 +264,7 @@ func CreateConfig() *Config {
 type OublietteShunt struct {
 	next             http.Handler
 	name             string
+	config           *Config
 	authorizedTokens []string
 	passThroughPaths []string
 	lurePaths        []string
@@ -271,6 +274,26 @@ type OublietteShunt struct {
 	cursorSecret     string
 	sandboxTimeout   time.Duration
 	proxy            *httputil.ReverseProxy
+	logOnceMu        sync.Mutex
+	loggedAutoHosts  map[string]bool
+}
+
+type oublietteKeys struct {
+	HostSeed         string
+	TenantKey        string
+	CursorSecret     string
+	AuthorizedTokens []string
+	TenantWasAuto    bool
+	TokenWasAuto     bool
+}
+
+type autoKeysLogEvent struct {
+	Event                  string `json:"event"`
+	Mode                   string `json:"mode"`
+	SiSuTenantKey          string `json:"sisu_tenant_key"`
+	AuthorizedTokenPreview string `json:"authorized_token_preview"`
+	DashboardURL           string `json:"dashboard_url"`
+	Warning                string `json:"warning"`
 }
 
 // cursorState carries the signed sticky session and pagination state encoded inside ?cursor=<base64url-hmac>.
@@ -409,9 +432,67 @@ func splitCommaList(raw string) []string {
 	return out
 }
 
+func sha256Hex(input string) string {
+	sum := sha256.Sum256([]byte(input))
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeHostSeed(rawHost string) string {
+	clean := func(s string) string {
+		s = strings.TrimSpace(s)
+		s = strings.TrimRight(s, "\r\n")
+		if s == "" {
+			return ""
+		}
+		if hostOnly, _, err := net.SplitHostPort(s); err == nil {
+			s = hostOnly
+		}
+		s = strings.ToLower(strings.TrimSpace(s))
+		s = strings.TrimRight(s, ".\r\n")
+		return s
+	}
+
+	if seed := clean(rawHost); seed != "" {
+		return seed
+	}
+	if hn, err := os.Hostname(); err == nil {
+		if seed := clean(hn); seed != "" {
+			return seed
+		}
+	}
+	return "localhost"
+}
+
+func cloneConfig(cfg *Config) *Config {
+	if cfg == nil {
+		return &Config{}
+	}
+	cp := *cfg
+	if cfg.AuthorizedTokens != nil {
+		cp.AuthorizedTokens = append([]string(nil), cfg.AuthorizedTokens...)
+	}
+	if cfg.PassThroughPaths != nil {
+		cp.PassThroughPaths = append([]string(nil), cfg.PassThroughPaths...)
+	}
+	if cfg.ExemptPaths != nil {
+		cp.ExemptPaths = append([]string(nil), cfg.ExemptPaths...)
+	}
+	if cfg.LurePaths != nil {
+		cp.LurePaths = append([]string(nil), cfg.LurePaths...)
+	}
+	if cfg.Auth401Paths != nil {
+		cp.Auth401Paths = append([]string(nil), cfg.Auth401Paths...)
+	}
+	return &cp
+}
+
 func collectAuthorizedTokens(config *Config) []string {
 	seen := make(map[string]struct{})
-	tokens := make([]string, 0, len(config.AuthorizedTokens)+2)
+	var capHint int
+	if config != nil {
+		capHint = len(config.AuthorizedTokens) + 2
+	}
+	tokens := make([]string, 0, capHint)
 
 	addToken := func(raw string) {
 		tok := normalizeToken(raw)
@@ -425,20 +506,88 @@ func collectAuthorizedTokens(config *Config) []string {
 		tokens = append(tokens, tok)
 	}
 
-	addToken(config.ExpectedToken)
-	addToken(config.AuthorizedToken)
-	for _, tok := range config.AuthorizedTokens {
-		addToken(tok)
+	if config != nil {
+		addToken(config.ExpectedToken)
+		addToken(config.AuthorizedToken)
+		for _, tok := range config.AuthorizedTokens {
+			addToken(tok)
+		}
 	}
 
 	if len(tokens) == 0 {
-		for _, tok := range splitCommaList(os.Getenv("AUTHORIZED_TOKENS")) {
-			addToken(tok)
+		for _, envName := range []string{"AUTHORIZED_TOKENS", "AUTHORIZED_TOKEN", "OUBLIETTE_BEARER_TOKEN"} {
+			for _, tok := range splitCommaList(os.Getenv(envName)) {
+				addToken(tok)
+			}
 		}
-		addToken(os.Getenv("OUBLIETTE_BEARER_TOKEN"))
 	}
 
 	return tokens
+}
+
+func resolveOublietteKeys(cfg *Config, host string) oublietteKeys {
+	hostSeed := normalizeHostSeed(host)
+
+	var tenantKey string
+	if cfg != nil {
+		tenantKey = strings.TrimSpace(cfg.TenantKey)
+	}
+	if tenantKey == "" {
+		tenantKey = strings.TrimSpace(os.Getenv("SISU_TENANT_KEY"))
+	}
+	if tenantKey == "" {
+		tenantKey = strings.TrimSpace(os.Getenv("OUBLIETTE_TENANT_KEY"))
+	}
+	if tenantKey == "" {
+		tenantKey = strings.TrimSpace(os.Getenv("TENANT_KEY"))
+	}
+	tenantWasAuto := false
+	if tenantKey == "" {
+		tenantKey = "sisu_" + sha256Hex("sisu-tenant:"+hostSeed)[:16]
+		tenantWasAuto = true
+	}
+
+	var cursorSecret string
+	if cfg != nil {
+		cursorSecret = strings.TrimSpace(cfg.CursorSecret)
+	}
+	if cursorSecret == "" {
+		cursorSecret = strings.TrimSpace(os.Getenv("OUBLIETTE_CURSOR_SECRET"))
+	}
+	if cursorSecret == "" {
+		cursorSecret = sha256Hex("oubliette-cursor:" + tenantKey)
+	}
+
+	tokens := collectAuthorizedTokens(cfg)
+	tokenWasAuto := false
+	if len(tokens) == 0 {
+		autoToken := "tok_auto_" + sha256Hex("oubliette-auth:"+tenantKey+":"+hostSeed)[:24]
+		tokens = []string{autoToken}
+		tokenWasAuto = true
+	}
+
+	return oublietteKeys{
+		HostSeed:         hostSeed,
+		TenantKey:        tenantKey,
+		CursorSecret:     cursorSecret,
+		AuthorizedTokens: tokens,
+		TenantWasAuto:    tenantWasAuto,
+		TokenWasAuto:     tokenWasAuto,
+	}
+}
+
+func maskTokenPreview(tok string) string {
+	if tok == "" {
+		return ""
+	}
+	if len(tok) <= 12 {
+		prefixLen := 4
+		if len(tok) < prefixLen {
+			prefixLen = len(tok)
+		}
+		return tok[:prefixLen] + "..."
+	}
+	return tok[:13] + "..." + tok[len(tok)-4:]
 }
 
 func normalizePathEntry(raw string) string {
@@ -509,41 +658,16 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 	if config == nil {
 		config = CreateConfig()
 	}
+	cfgCopy := cloneConfig(config)
+	initialKeys := resolveOublietteKeys(cfgCopy, "")
 
-	authorizedTokens := collectAuthorizedTokens(config)
-
-	tenantKey := strings.TrimSpace(config.TenantKey)
-	if tenantKey == "" {
-		tenantKey = strings.TrimSpace(os.Getenv("SISU_TENANT_KEY"))
-	}
-	if tenantKey == "" {
-		tenantKey = strings.TrimSpace(os.Getenv("OUBLIETTE_TENANT_KEY"))
-	}
-	if tenantKey == "" {
-		tenantKey = strings.TrimSpace(os.Getenv("TENANT_KEY"))
-	}
-	if tenantKey == "" {
-		tenantKey = defaultTenantKey
-	}
-
-	cursorSecret := strings.TrimSpace(config.CursorSecret)
-	if cursorSecret == "" {
-		cursorSecret = strings.TrimSpace(os.Getenv("OUBLIETTE_CURSOR_SECRET"))
-	}
-	if cursorSecret == "" {
-		cursorSecret = tenantKey
-	}
-	if cursorSecret == "" {
-		cursorSecret = defaultCursorSecret
-	}
-
-	timeoutMs := config.SandboxTimeoutMs
+	timeoutMs := cfgCopy.SandboxTimeoutMs
 	if timeoutMs <= 0 {
 		timeoutMs = defaultSandboxTimeoutMs
 	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 
-	rawPassThrough := config.PassThroughPaths
+	rawPassThrough := cfgCopy.PassThroughPaths
 	if rawPassThrough == nil {
 		if envPaths := splitCommaList(os.Getenv("PASS_THROUGH_PATHS")); len(envPaths) > 0 {
 			rawPassThrough = envPaths
@@ -551,12 +675,12 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 			rawPassThrough = defaultPassThroughPaths()
 		}
 	}
-	mergedPassThrough := make([]string, 0, len(rawPassThrough)+len(config.ExemptPaths))
+	mergedPassThrough := make([]string, 0, len(rawPassThrough)+len(cfgCopy.ExemptPaths))
 	mergedPassThrough = append(mergedPassThrough, rawPassThrough...)
-	mergedPassThrough = append(mergedPassThrough, config.ExemptPaths...)
+	mergedPassThrough = append(mergedPassThrough, cfgCopy.ExemptPaths...)
 	passThroughPaths := normalizePathList(mergedPassThrough)
 
-	rawLures := config.LurePaths
+	rawLures := cfgCopy.LurePaths
 	if rawLures == nil {
 		if envLures := splitCommaList(os.Getenv("LURE_PATHS")); len(envLures) > 0 {
 			rawLures = envLures
@@ -566,7 +690,7 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 	}
 	lurePaths := normalizePathList(rawLures)
 
-	rawAuth401 := config.Auth401Paths
+	rawAuth401 := cfgCopy.Auth401Paths
 	if rawAuth401 == nil {
 		rawAuth401 = splitCommaList(os.Getenv("AUTH_401_PATHS"))
 	}
@@ -575,17 +699,19 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 	shunt := &OublietteShunt{
 		next:             next,
 		name:             name,
-		authorizedTokens: authorizedTokens,
+		config:           cfgCopy,
+		authorizedTokens: initialKeys.AuthorizedTokens,
 		passThroughPaths: passThroughPaths,
 		lurePaths:        lurePaths,
 		auth401Paths:     auth401Paths,
-		auth401OnExpired: config.Auth401OnExpired,
-		tenantKey:        tenantKey,
-		cursorSecret:     cursorSecret,
+		auth401OnExpired: cfgCopy.Auth401OnExpired,
+		tenantKey:        initialKeys.TenantKey,
+		cursorSecret:     initialKeys.CursorSecret,
 		sandboxTimeout:   timeout,
+		loggedAutoHosts:  make(map[string]bool),
 	}
 
-	sandboxRaw := strings.TrimSpace(config.SandboxURL)
+	sandboxRaw := strings.TrimSpace(cfgCopy.SandboxURL)
 	if sandboxRaw == "" {
 		sandboxRaw = strings.TrimSpace(os.Getenv("SANDBOX_URL"))
 	}
@@ -593,13 +719,15 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		sandboxRaw = defaultSandboxURL
 	}
 	if targetURL, err := url.Parse(sandboxRaw); err == nil && targetURL.Scheme != "" && targetURL.Host != "" {
-		shunt.proxy = buildSandboxProxy(targetURL, timeout, cursorSecret)
+		shunt.proxy = buildSandboxProxy(targetURL, timeout, func(req *http.Request) string {
+			return shunt.resolveKeysForRequest(req).CursorSecret
+		})
 	}
 
 	return shunt, nil
 }
 
-func buildSandboxProxy(targetURL *url.URL, timeout time.Duration, cursorSecret string) *httputil.ReverseProxy {
+func buildSandboxProxy(targetURL *url.URL, timeout time.Duration, secretForRequest func(*http.Request) string) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(targetURL)
 
 	baseDirector := proxy.Director
@@ -639,6 +767,10 @@ func buildSandboxProxy(targetURL *url.URL, timeout time.Duration, cursorSecret s
 		if !isPublicDir {
 			page := 1
 			if resp.Request != nil && resp.Request.URL != nil {
+				cursorSecret := defaultCursorSecret
+				if secretForRequest != nil {
+					cursorSecret = secretForRequest(resp.Request)
+				}
 				if parsed, ok := decodeCursor(cursorSecret, resp.Request.URL.Query().Get("cursor")); ok {
 					page = parsed.Page + 1
 				}
@@ -658,6 +790,10 @@ func buildSandboxProxy(targetURL *url.URL, timeout time.Duration, cursorSecret s
 			writeLureResponse(rw, req.Method)
 			return
 		}
+		cursorSecret := defaultCursorSecret
+		if secretForRequest != nil {
+			cursorSecret = secretForRequest(req)
+		}
 		writeFallbackTrap(rw, req, cursorSecret)
 	}
 
@@ -676,19 +812,23 @@ func constantTimeSecretEquals(provided, expected string) bool {
 	return subtle.ConstantTimeCompare(providedDigest[:], expectedDigest[:]) == 1
 }
 
-// verifyBearerToken checks providedToken against every configured authorized
-// token without early return so token list position never leaks timing info.
-func (o *OublietteShunt) verifyBearerToken(providedToken string) bool {
-	if len(o.authorizedTokens) == 0 {
+func verifyBearerTokenList(providedToken string, authorizedTokens []string) bool {
+	if len(authorizedTokens) == 0 {
 		return false
 	}
 	matched := false
-	for _, tok := range o.authorizedTokens {
+	for _, tok := range authorizedTokens {
 		if constantTimeSecretEquals(providedToken, tok) {
 			matched = true
 		}
 	}
 	return matched
+}
+
+// verifyBearerToken checks providedToken against every configured authorized
+// token without early return so token list position never leaks timing info.
+func (o *OublietteShunt) verifyBearerToken(providedToken string) bool {
+	return verifyBearerTokenList(providedToken, o.authorizedTokens)
 }
 
 func (o *OublietteShunt) isLurePath(reqPath string) bool {
@@ -1301,12 +1441,48 @@ func writeFallbackTrap(rw http.ResponseWriter, req *http.Request, cursorSecret s
 	}
 }
 
-func (o *OublietteShunt) shunt(rw http.ResponseWriter, req *http.Request, reason string) {
+func (o *OublietteShunt) resolveKeysForRequest(req *http.Request) oublietteKeys {
+	return resolveOublietteKeys(o.config, extractEffectiveHost(req))
+}
+
+func (o *OublietteShunt) logAutoKeysOnce(keys oublietteKeys) {
+	if !keys.TenantWasAuto && !keys.TokenWasAuto {
+		return
+	}
+	o.logOnceMu.Lock()
+	if o.loggedAutoHosts == nil {
+		o.loggedAutoHosts = make(map[string]bool)
+	}
+	if o.loggedAutoHosts[keys.HostSeed] {
+		o.logOnceMu.Unlock()
+		return
+	}
+	o.loggedAutoHosts[keys.HostSeed] = true
+	o.logOnceMu.Unlock()
+
+	var preview string
+	if len(keys.AuthorizedTokens) > 0 {
+		preview = maskTokenPreview(keys.AuthorizedTokens[0])
+	}
+	evt := autoKeysLogEvent{
+		Event:                  "oubliette_auto_keys_active",
+		Mode:                   "zero-config-bootstrap",
+		SiSuTenantKey:          keys.TenantKey,
+		AuthorizedTokenPreview: preview,
+		DashboardURL:           defaultSandboxURL + "/dashboard?tenant=" + keys.TenantKey,
+		Warning:                "Auto-derived deterministic keys are active for zero-config bootstrap. Set explicit AUTHORIZED_TOKENS (and SISU_TENANT_KEY / OUBLIETTE_CURSOR_SECRET) before production use.",
+	}
+	if encoded, err := json.Marshal(evt); err == nil {
+		log.Printf("%s", encoded)
+	}
+}
+
+func (o *OublietteShunt) shuntWithKeys(rw http.ResponseWriter, req *http.Request, reason string, keys oublietteKeys) {
 	req.Header.Del("X-Oubliette-Layer")
 	req.Header.Del("Authorization")
 	req.Header.Del("X-2KKET-Tenant-Key")
-	if o.tenantKey != "" {
-		req.Header.Set(tenantKeyHeader, o.tenantKey)
+	if keys.TenantKey != "" {
+		req.Header.Set(tenantKeyHeader, keys.TenantKey)
 	} else {
 		req.Header.Del(tenantKeyHeader)
 	}
@@ -1314,13 +1490,17 @@ func (o *OublietteShunt) shunt(rw http.ResponseWriter, req *http.Request, reason
 	req.Header.Set("X-Oubliette-Shunt-Reason", reason)
 
 	if o.proxy == nil {
-		writeFallbackTrap(rw, req, o.cursorSecret)
+		writeFallbackTrap(rw, req, keys.CursorSecret)
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(req.Context(), o.sandboxTimeout)
 	defer cancel()
 	o.proxy.ServeHTTP(rw, req.WithContext(ctx))
+}
+
+func (o *OublietteShunt) shunt(rw http.ResponseWriter, req *http.Request, reason string) {
+	o.shuntWithKeys(rw, req, reason, o.resolveKeysForRequest(req))
 }
 
 func (o *OublietteShunt) servePublicDirectoryPath(rw http.ResponseWriter, req *http.Request) {
@@ -1352,53 +1532,57 @@ func (o *OublietteShunt) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// 3. Spoofed internal Oubliette headers ALWAYS shunt regardless of path or credentials
+	// 3. Resolve zero-config deterministic keys per host and log once if auto-derived
+	keys := o.resolveKeysForRequest(req)
+	o.logAutoKeysOnce(keys)
+
+	// 4. Spoofed internal Oubliette headers ALWAYS shunt regardless of path or credentials
 	if spoofedHeaderDetected {
-		o.shunt(wrappedRW, req, "spoofed_oubliette_header")
+		o.shuntWithKeys(wrappedRW, req, "spoofed_oubliette_header", keys)
 		return
 	}
 
-	// 4. Pass-through paths (including backward-compatible exemptPaths) bypass auth without setting X-Oubliette-Layer
+	// 5. Pass-through paths (including backward-compatible exemptPaths) bypass auth without setting X-Oubliette-Layer
 	if matchesPathList(req.URL.Path, o.passThroughPaths) {
 		o.next.ServeHTTP(wrappedRW, req)
 		return
 	}
 
-	// 5. Extract and verify Bearer token in constant time
+	// 6. Extract and verify Bearer token in constant time
 	authHeader := req.Header.Get("Authorization")
 	if authHeader == "" {
 		if matchesPathList(req.URL.Path, o.auth401Paths) && !o.isDecoyEligiblePath(req.URL.Path) {
 			writeUnauthorized(wrappedRW)
 			return
 		}
-		o.shunt(wrappedRW, req, "missing_authorization")
+		o.shuntWithKeys(wrappedRW, req, "missing_authorization", keys)
 		return
 	}
 
 	providedToken, ok := extractBearerToken(authHeader)
 	if !ok {
 		if o.isDecoyEligiblePath(req.URL.Path) {
-			o.shunt(wrappedRW, req, "malformed_authorization")
+			o.shuntWithKeys(wrappedRW, req, "malformed_authorization", keys)
 			return
 		}
 		if o.auth401OnExpired || matchesPathList(req.URL.Path, o.auth401Paths) {
 			writeUnauthorized(wrappedRW)
 			return
 		}
-		o.shunt(wrappedRW, req, "malformed_authorization")
+		o.shuntWithKeys(wrappedRW, req, "malformed_authorization", keys)
 		return
 	}
 
-	if !o.verifyBearerToken(providedToken) {
+	if !verifyBearerTokenList(providedToken, keys.AuthorizedTokens) {
 		if o.isDecoyEligiblePath(req.URL.Path) {
-			o.shunt(wrappedRW, req, "invalid_bearer_token")
+			o.shuntWithKeys(wrappedRW, req, "invalid_bearer_token", keys)
 			return
 		}
 		if o.auth401OnExpired || matchesPathList(req.URL.Path, o.auth401Paths) {
 			writeUnauthorized(wrappedRW)
 			return
 		}
-		o.shunt(wrappedRW, req, "invalid_bearer_token")
+		o.shuntWithKeys(wrappedRW, req, "invalid_bearer_token", keys)
 		return
 	}
 

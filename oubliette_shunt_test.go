@@ -1,12 +1,14 @@
 package traefik_oubliette_plugin
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -151,8 +153,9 @@ func TestTenantKeyEnvPrecedence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New() error = %v", err)
 		}
-		if got := mw.(*OublietteShunt).tenantKey; got != defaultTenantKey {
-			t.Fatalf("expected tenantKey=%q, got %q", defaultTenantKey, got)
+		want := "sisu_" + sha256Hex("sisu-tenant:"+normalizeHostSeed(""))[:16]
+		if got := mw.(*OublietteShunt).tenantKey; got != want {
+			t.Fatalf("expected deterministic tenantKey=%q, got %q", want, got)
 		}
 	})
 }
@@ -1279,8 +1282,9 @@ func TestCursorSecretPrecedence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New() error = %v", err)
 		}
-		if got := mw.(*OublietteShunt).cursorSecret; got != "tenant-fallback-key" {
-			t.Fatalf("expected cursorSecret=tenant-fallback-key, got %q", got)
+		want := sha256Hex("oubliette-cursor:tenant-fallback-key")
+		if got := mw.(*OublietteShunt).cursorSecret; got != want {
+			t.Fatalf("expected cursorSecret=%q, got %q", want, got)
 		}
 	})
 }
@@ -2332,5 +2336,236 @@ func TestStage3MultiHopPaginationContinuityAllSchemas(t *testing.T) {
 				verifyFourHopChain(t, tc.startPath, tc.wantSlug)
 			})
 		}
+	})
+}
+
+func TestZeroConfigDeterministicKeyDerivation(t *testing.T) {
+	clearKeyEnvs := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"SISU_TENANT_KEY", "OUBLIETTE_TENANT_KEY", "TENANT_KEY",
+			"OUBLIETTE_CURSOR_SECRET",
+			"AUTHORIZED_TOKENS", "AUTHORIZED_TOKEN", "OUBLIETTE_BEARER_TOKEN",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("empty_config_deterministic_derivation_and_host_normalization", func(t *testing.T) {
+		clearKeyEnvs(t)
+
+		k1 := resolveOublietteKeys(&Config{}, "Api.Example.COM:8443\r\n")
+		k2 := resolveOublietteKeys(&Config{}, "api.example.com.")
+
+		if k1.HostSeed != "api.example.com" {
+			t.Fatalf("expected normalized hostSeed=api.example.com, got %q", k1.HostSeed)
+		}
+		if !k1.TenantWasAuto || !k1.TokenWasAuto {
+			t.Fatalf("expected TenantWasAuto=true and TokenWasAuto=true, got %+v", k1)
+		}
+		wantTenant := "sisu_" + sha256Hex("sisu-tenant:api.example.com")[:16]
+		if k1.TenantKey != wantTenant {
+			t.Fatalf("expected TenantKey=%q, got %q", wantTenant, k1.TenantKey)
+		}
+		wantCursor := sha256Hex("oubliette-cursor:" + wantTenant)
+		if k1.CursorSecret != wantCursor {
+			t.Fatalf("expected CursorSecret=%q, got %q", wantCursor, k1.CursorSecret)
+		}
+		wantToken := "tok_auto_" + sha256Hex("oubliette-auth:"+wantTenant+":api.example.com")[:24]
+		if len(k1.AuthorizedTokens) != 1 || k1.AuthorizedTokens[0] != wantToken {
+			t.Fatalf("expected AuthorizedTokens=[%q], got %v", wantToken, k1.AuthorizedTokens)
+		}
+		if !reflect.DeepEqual(k1, k2) {
+			t.Fatalf("expected cross-call consistency for equivalent hosts:\nk1=%+v\nk2=%+v", k1, k2)
+		}
+
+		// Empty host falls back to os.Hostname()
+		kEmpty := resolveOublietteKeys(&Config{}, "")
+		if kEmpty.HostSeed == "" || !strings.HasPrefix(kEmpty.TenantKey, "sisu_") {
+			t.Fatalf("expected non-empty hostname fallback and sisu_ tenant key, got %+v", kEmpty)
+		}
+	})
+
+	t.Run("explicit_secret_overrides_and_comma_splitting", func(t *testing.T) {
+		clearKeyEnvs(t)
+		t.Setenv("SISU_TENANT_KEY", "tenant-env-explicit")
+		t.Setenv("OUBLIETTE_CURSOR_SECRET", "cursor-env-explicit")
+		t.Setenv("AUTHORIZED_TOKEN", " tok_a , , Bearer tok_b , ")
+
+		keys := resolveOublietteKeys(&Config{}, "service.internal:9000")
+		if keys.TenantWasAuto || keys.TokenWasAuto {
+			t.Fatalf("expected TenantWasAuto=false and TokenWasAuto=false when explicit secrets set, got %+v", keys)
+		}
+		if keys.TenantKey != "tenant-env-explicit" {
+			t.Fatalf("expected TenantKey=tenant-env-explicit, got %q", keys.TenantKey)
+		}
+		if keys.CursorSecret != "cursor-env-explicit" {
+			t.Fatalf("expected CursorSecret=cursor-env-explicit, got %q", keys.CursorSecret)
+		}
+		wantTokens := []string{"tok_a", "tok_b"}
+		if !reflect.DeepEqual(keys.AuthorizedTokens, wantTokens) {
+			t.Fatalf("expected AuthorizedTokens=%v, got %v", wantTokens, keys.AuthorizedTokens)
+		}
+	})
+
+	t.Run("log_once_per_host_deduplication", func(t *testing.T) {
+		clearKeyEnvs(t)
+
+		var buf bytes.Buffer
+		prevOut := log.Writer()
+		prevFlags := log.Flags()
+		log.SetOutput(&buf)
+		log.SetFlags(0)
+		defer func() {
+			log.SetOutput(prevOut)
+			log.SetFlags(prevFlags)
+		}()
+
+		origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		cfg := CreateConfig()
+		cfg.SandboxURL = ""
+		mw, err := New(context.Background(), origin, cfg, "oubliette")
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		// Disable proxy so test never makes network calls
+		mw.(*OublietteShunt).proxy = nil
+
+		for i := 0; i < 3; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/items", nil)
+			req.Host = "alpha.example.com:8080"
+			mw.ServeHTTP(httptest.NewRecorder(), req)
+		}
+		for i := 0; i < 2; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/items", nil)
+			req.Host = "beta.example.com"
+			mw.ServeHTTP(httptest.NewRecorder(), req)
+		}
+
+		lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected exactly 2 log-once lines (one per host), got %d:\n%s", len(lines), buf.String())
+		}
+
+		var ev1, ev2 autoKeysLogEvent
+		if err := json.Unmarshal([]byte(lines[0]), &ev1); err != nil {
+			t.Fatalf("failed to parse first log JSON: %v (%s)", err, lines[0])
+		}
+		if err := json.Unmarshal([]byte(lines[1]), &ev2); err != nil {
+			t.Fatalf("failed to parse second log JSON: %v (%s)", err, lines[1])
+		}
+		alphaKeys := resolveOublietteKeys(cfg, "alpha.example.com")
+		if ev1.Event != "oubliette_auto_keys_active" || ev1.Mode != "zero-config-bootstrap" {
+			t.Fatalf("unexpected event/mode in log: %+v", ev1)
+		}
+		if ev1.SiSuTenantKey != alphaKeys.TenantKey {
+			t.Fatalf("expected sisu_tenant_key=%q, got %q", alphaKeys.TenantKey, ev1.SiSuTenantKey)
+		}
+		if ev1.DashboardURL != "https://sandbox.getoubliette.com/dashboard?tenant="+alphaKeys.TenantKey {
+			t.Fatalf("unexpected dashboard_url=%q", ev1.DashboardURL)
+		}
+		if ev1.AuthorizedTokenPreview == "" || strings.Contains(ev1.AuthorizedTokenPreview, alphaKeys.AuthorizedTokens[0]) {
+			t.Fatalf("expected masked authorized_token_preview, got %q", ev1.AuthorizedTokenPreview)
+		}
+		if ev1.Warning == "" {
+			t.Fatalf("expected non-empty warning in log event")
+		}
+		if ev2.SiSuTenantKey == ev1.SiSuTenantKey {
+			t.Fatalf("expected distinct tenant keys for alpha vs beta hosts")
+		}
+
+		// Explicit tenant + explicit token must not emit auto-key log
+		buf.Reset()
+		explicitCfg := CreateConfig()
+		explicitCfg.TenantKey = "explicit-tenant"
+		explicitCfg.AuthorizedTokens = []string{"explicit-token"}
+		mwExplicit, err := New(context.Background(), origin, explicitCfg, "oubliette")
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		mwExplicit.(*OublietteShunt).proxy = nil
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/items", nil)
+		req.Host = "gamma.example.com"
+		mwExplicit.ServeHTTP(httptest.NewRecorder(), req)
+		if buf.Len() != 0 {
+			t.Fatalf("expected zero auto-key logs when explicit tenant and token are set, got %q", buf.String())
+		}
+	})
+
+	t.Run("zero_config_valid_invalid_missing_bearer_routing_and_header_sanitization", func(t *testing.T) {
+		clearKeyEnvs(t)
+
+		var sandboxTenant, sandboxPlugin string
+		sandbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sandboxTenant = r.Header.Get("X-SiSu-Tenant-Key")
+			sandboxPlugin = r.Header.Get("X-SiSu-Plugin")
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Oubliette-Layer", "Layer-3-KillZone")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"shunted":true}`))
+		}))
+		defer sandbox.Close()
+
+		var originLayer string
+		originCalls := 0
+		origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			originCalls++
+			originLayer = r.Header.Get("X-Oubliette-Layer")
+			w.Header().Set("X-Oubliette-Internal", "leak-attempt")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		})
+
+		cfg := CreateConfig()
+		cfg.SandboxURL = sandbox.URL
+		mw, err := New(context.Background(), origin, cfg, "oubliette")
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		derived := resolveOublietteKeys(cfg, "zero.example.com:8080")
+
+		// 1. Valid auto-derived Bearer token routes to origin
+		reqValid := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+		reqValid.Host = "zero.example.com:8080"
+		reqValid.Header.Set("Authorization", "Bearer "+derived.AuthorizedTokens[0])
+		recValid := httptest.NewRecorder()
+		mw.ServeHTTP(recValid, reqValid)
+
+		if recValid.Code != http.StatusOK || originCalls != 1 || originLayer != productionLayerHeader {
+			t.Fatalf("expected valid auto-derived token to pass to origin; code=%d calls=%d layer=%q", recValid.Code, originCalls, originLayer)
+		}
+		assertNoOublietteEgressHeaders(t, recValid.Header())
+
+		// 2. Invalid Bearer token on non-lure path returns 401 (Auth401OnExpired: true)
+		reqInvalid := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+		reqInvalid.Host = "zero.example.com:8080"
+		reqInvalid.Header.Set("Authorization", "Bearer wrong-token")
+		recInvalid := httptest.NewRecorder()
+		mw.ServeHTTP(recInvalid, reqInvalid)
+
+		if recInvalid.Code != http.StatusUnauthorized || originCalls != 1 {
+			t.Fatalf("expected 401 on invalid token; code=%d calls=%d", recInvalid.Code, originCalls)
+		}
+		assertNoOublietteEgressHeaders(t, recInvalid.Header())
+
+		// 3. Missing Authorization shunts to sandbox with X-SiSu-Tenant-Key & X-SiSu-Plugin
+		reqMissing := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+		reqMissing.Host = "zero.example.com:8080"
+		recMissing := httptest.NewRecorder()
+		mw.ServeHTTP(recMissing, reqMissing)
+
+		if recMissing.Code != http.StatusOK || originCalls != 1 {
+			t.Fatalf("expected 200 OK shunt on missing auth; code=%d calls=%d", recMissing.Code, originCalls)
+		}
+		if sandboxTenant != derived.TenantKey {
+			t.Fatalf("expected X-SiSu-Tenant-Key=%q, got %q", derived.TenantKey, sandboxTenant)
+		}
+		if sandboxPlugin != "traefik-plugin" {
+			t.Fatalf("expected X-SiSu-Plugin=traefik-plugin, got %q", sandboxPlugin)
+		}
+		assertNoOublietteEgressHeaders(t, recMissing.Header())
 	})
 }

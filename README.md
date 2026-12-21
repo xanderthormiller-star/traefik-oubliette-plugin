@@ -4,7 +4,8 @@ A Traefik v3 HTTP middleware plugin implementing **Oubliette** Layer-0 / Layer-1
 
 ## Features
 
-- **Constant-Time Multi-Token Auth**: Validates `Authorization: Bearer <token>` against `authorizedTokens`, `authorizedToken`, `expectedToken`, or `AUTHORIZED_TOKENS` / `OUBLIETTE_BEARER_TOKEN` using SHA-256 digests and `crypto/subtle.ConstantTimeCompare`.
+- **Zero-Config Deterministic Key Derivation (`v1.3.0`)**: Works out-of-the-box with zero configuration by deterministically deriving a host-scoped `sisu_<16-hex>` tenant key, `cursorSecret`, and `tok_auto_<24-hex>` Bearer token, logging the active keys and dashboard URL once per host.
+- **Constant-Time Multi-Token Auth**: Validates `Authorization: Bearer <token>` against `authorizedTokens`, `authorizedToken`, `expectedToken`, or `AUTHORIZED_TOKENS` / `AUTHORIZED_TOKEN` / `OUBLIETTE_BEARER_TOKEN` using SHA-256 digests and `crypto/subtle.ConstantTimeCompare`.
 - **Anti-Spoofing Header Sanitisation**: Strips incoming `X-Oubliette-*` headers before auth and strips outgoing `X-Oubliette-*` headers on every response. Requests carrying spoofed `X-Oubliette-*` headers are always shunted with `200 OK`.
 - **Legitimate-User 401 Refresh Support**: Segment-aware `passThroughPaths` (`/health`, `/ready`, `/.well-known`, `/auth/refresh`, `/login`) bypass auth cleanly; expired or malformed tokens on non-lure paths return `401 Unauthorized` with RFC 6750 `WWW-Authenticate` when `auth401OnExpired: true`.
 - **Fail-Closed Decoy Fallback**: Proxies shunted traffic to `https://sandbox.getoubliette.com` with `X-SiSu-Tenant-Key`, falling back to route-shaped decoys (`/dashboard`, `/telemetry`, or paginated JSON with HMAC `?cursor=` tokens) if the sandbox is unreachable or returns non-`200`.
@@ -18,7 +19,7 @@ experimental:
   plugins:
     oubliette:
       moduleName: github.com/xanderthormiller-star/traefik-oubliette-plugin
-      version: v0.1.0
+      version: v1.3.0
 ```
 
 ## Docker Compose (Dynamic Config)
@@ -34,7 +35,7 @@ services:
       - "--providers.file.filename=/etc/traefik/dynamic.yml"
       - "--entrypoints.web.address=:80"
       - "--experimental.plugins.oubliette.moduleName=github.com/xanderthormiller-star/traefik-oubliette-plugin"
-      - "--experimental.plugins.oubliette.version=v0.1.0"
+      - "--experimental.plugins.oubliette.version=v1.3.0"
     ports:
       - "80:80"
     volumes:
@@ -113,11 +114,23 @@ spec:
       sandboxTimeoutMs: 4500
 ```
 
+## Zero-Config Bootstrap (`v1.3.0`)
+
+If `tenantKey`, `cursorSecret`, or `authorizedTokens` (and their environment variables) are left blank, the plugin deterministically derives host-scoped keys from the normalized request host (falling back to `os.Hostname()`):
+
+- `SISU_TENANT_KEY`: `sisu_<sha256("sisu-tenant:" + hostSeed)[:16]>`
+- `OUBLIETTE_CURSOR_SECRET`: `sha256("oubliette-cursor:" + tenantKey)`
+- `AUTHORIZED_TOKENS`: `tok_auto_<sha256("oubliette-auth:" + tenantKey + ":" + hostSeed)[:24]>`
+
+When auto-derived keys are active, the plugin logs a single JSON bootstrap notice per host (`event: "oubliette_auto_keys_active"`) with `sisu_tenant_key`, `authorized_token_preview`, and `dashboard_url`.
+
+> **Production Warning**: Zero-config auto-derived tokens are intended for instant local/staging bootstrap only. Always configure explicit `AUTHORIZED_TOKENS` (and `SISU_TENANT_KEY` / `OUBLIETTE_CURSOR_SECRET`) before exposing production workloads.
+
 ## Configuration Reference
 
 | Field | Env Fallback | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `authorizedTokens` | `AUTHORIZED_TOKENS` (comma-separated) | `[]` | Active Layer-0 Bearer secrets (supports key rotation) |
+| `authorizedTokens` | `AUTHORIZED_TOKENS`, `AUTHORIZED_TOKEN` (comma-separated) | Auto-derived `tok_auto_...` | Active Layer-0 Bearer secrets (supports key rotation) |
 | `authorizedToken` | — | `""` | Single-token alias merged into `authorizedTokens` |
 | `expectedToken` | `OUBLIETTE_BEARER_TOKEN` | `""` | Single-token fallback merged into `authorizedTokens` |
 | `passThroughPaths` | `PASS_THROUGH_PATHS` (comma-separated) | `["/health", "/ready", "/.well-known", "/auth/refresh", "/login"]` | Segment-aware paths bypassing auth after header sanitisation |
@@ -125,8 +138,8 @@ spec:
 | `lurePaths` | `LURE_PATHS` (comma-separated) | `["/api/v1/export/records", "/api/v1/internal/keys", "/api/v1/admin/ledger"]` | Trap paths that always shunt with `200 OK` |
 | `auth401Paths` | `AUTH_401_PATHS` (comma-separated) | `[]` | Non-lure paths returning `401` even when `Authorization` is missing |
 | `auth401OnExpired` | — | `true` | Return `401 Unauthorized` on expired/malformed tokens on non-lure paths |
-| `tenantKey` | `SISU_TENANT_KEY`, `OUBLIETTE_TENANT_KEY`, `TENANT_KEY` | `""` | Tenant key sent to the sandbox as `X-SiSu-Tenant-Key` |
-| `cursorSecret` | `OUBLIETTE_CURSOR_SECRET` | `tenantKey` (or internal default) | HMAC-SHA256 signing key for `?cursor=` pagination tokens |
+| `tenantKey` | `SISU_TENANT_KEY`, `OUBLIETTE_TENANT_KEY`, `TENANT_KEY` | Auto-derived `sisu_...` | Tenant key sent to the sandbox as `X-SiSu-Tenant-Key` |
+| `cursorSecret` | `OUBLIETTE_CURSOR_SECRET` | `sha256("oubliette-cursor:" + tenantKey)` | HMAC-SHA256 signing key for `?cursor=` pagination tokens |
 | `sandboxURL` | `SANDBOX_URL` | `"https://sandbox.getoubliette.com"` | Centralised Layer-1 sandbox URL |
 | `sandboxTimeoutMs` | — | `4500` | Upstream sandbox timeout in milliseconds |
 
