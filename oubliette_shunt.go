@@ -24,6 +24,7 @@
 package traefik_oubliette_plugin
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -40,6 +41,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +49,7 @@ import (
 )
 
 const (
+	pluginVersion              = "v1.5.0"
 	defaultSandboxURL          = "https://sandbox.getoubliette.com"
 	defaultTenantKey           = ""
 	defaultCursorSecret        = "northstar-cursor-hmac-v1"
@@ -55,6 +58,14 @@ const (
 	pluginHeaderValue          = "traefik-plugin"
 	defaultSandboxTimeoutMs    = 4500
 	productionLayerHeader      = "Layer-0-Production"
+	modeShadowLogOnly          = "shadow-log-only"
+	modeAPIClosed              = "api-closed"
+	modeWebSelective           = "web-selective"
+	decoyExecEdgeLocal         = "edge-local"
+	decoyExecRemote            = "remote"
+	defaultEdgeMaxShuntRPS     = 100
+	telemetryChannelCapacity   = 256
+	telemetryHTTPTimeout       = 2500 * time.Millisecond
 	cursorVersionPrefix        = "v2"
 	cursorSeparatorByte        = byte(0x1f)
 	cursorHMACLen              = 16
@@ -232,50 +243,128 @@ func defaultLurePaths() []string {
 	return []string{"/api/v1/export/records", "/api/v1/internal/keys", "/api/v1/admin/ledger"}
 }
 
+func defaultProtectedPathPrefixes() []string {
+	return []string{"/api/"}
+}
+
 // Config holds the Traefik plugin configuration.
 type Config struct {
-	ExpectedToken    string   `json:"expectedToken,omitempty"`
-	AuthorizedToken  string   `json:"authorizedToken,omitempty"`
-	AuthorizedTokens []string `json:"authorizedTokens,omitempty"`
-	PassThroughPaths []string `json:"passThroughPaths,omitempty"`
-	ExemptPaths      []string `json:"exemptPaths,omitempty"`
-	LurePaths        []string `json:"lurePaths,omitempty"`
-	Auth401Paths     []string `json:"auth401Paths,omitempty"`
-	Auth401OnExpired bool     `json:"auth401OnExpired,omitempty"`
-	TenantKey        string   `json:"tenantKey,omitempty"`
-	CursorSecret     string   `json:"cursorSecret,omitempty"`
-	SandboxURL       string   `json:"sandboxURL,omitempty"`
-	SandboxTimeoutMs int      `json:"sandboxTimeoutMs,omitempty"`
+	OublietteMode         string   `json:"oublietteMode,omitempty"`
+	ExpectedToken         string   `json:"expectedToken,omitempty"`
+	AuthorizedToken       string   `json:"authorizedToken,omitempty"`
+	AuthorizedTokens      []string `json:"authorizedTokens,omitempty"`
+	PassThroughPaths      []string `json:"passThroughPaths,omitempty"`
+	ExemptPaths           []string `json:"exemptPaths,omitempty"`
+	LurePaths             []string `json:"lurePaths,omitempty"`
+	Auth401Paths          []string `json:"auth401Paths,omitempty"`
+	Auth401OnExpired      bool     `json:"auth401OnExpired,omitempty"`
+	ProtectedPathPrefixes []string `json:"protectedPathPrefixes,omitempty"`
+	ShuntHTMLNavigation   bool     `json:"shuntHTMLNavigation,omitempty"`
+	VerifiedCrawlerCIDRs  []string `json:"verifiedCrawlerCIDRs,omitempty"`
+	DecoyExecution        string   `json:"decoyExecution,omitempty"`
+	EdgeMaxShuntRPS       int      `json:"edgeMaxShuntRPS,omitempty"`
+	TenantKey             string   `json:"tenantKey,omitempty"`
+	TenantID              string   `json:"tenantID,omitempty"`
+	IngestSecret          string   `json:"ingestSecret,omitempty"`
+	CursorSecret          string   `json:"cursorSecret,omitempty"`
+	SandboxURL            string   `json:"sandboxURL,omitempty"`
+	SandboxTimeoutMs      int      `json:"sandboxTimeoutMs,omitempty"`
+	OriginURL             string   `json:"originURL,omitempty"`
+	CFAccessClientID      string   `json:"cfAccessClientId,omitempty"`
+	CFAccessClientSecret  string   `json:"cfAccessClientSecret,omitempty"`
 }
 
 // CreateConfig creates the default plugin configuration.
 func CreateConfig() *Config {
 	return &Config{
-		PassThroughPaths: defaultPassThroughPaths(),
-		LurePaths:        defaultLurePaths(),
-		Auth401OnExpired: true,
-		SandboxURL:       defaultSandboxURL,
-		TenantKey:        defaultTenantKey,
-		SandboxTimeoutMs: defaultSandboxTimeoutMs,
+		OublietteMode:         modeShadowLogOnly,
+		PassThroughPaths:      defaultPassThroughPaths(),
+		LurePaths:             defaultLurePaths(),
+		ProtectedPathPrefixes: defaultProtectedPathPrefixes(),
+		ShuntHTMLNavigation:   false,
+		Auth401OnExpired:      true,
+		DecoyExecution:        decoyExecEdgeLocal,
+		EdgeMaxShuntRPS:       defaultEdgeMaxShuntRPS,
+		SandboxURL:            defaultSandboxURL,
+		TenantKey:             defaultTenantKey,
+		SandboxTimeoutMs:      defaultSandboxTimeoutMs,
 	}
+}
+
+type tokenBucket struct {
+	mu     sync.Mutex
+	rate   float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newTokenBucket(rps int) *tokenBucket {
+	if rps <= 0 {
+		rps = defaultEdgeMaxShuntRPS
+	}
+	rate := float64(rps)
+	return &tokenBucket{
+		rate:   rate,
+		burst:  rate,
+		tokens: rate,
+		last:   time.Now(),
+	}
+}
+
+func (tb *tokenBucket) Allow() bool {
+	if tb == nil {
+		return true
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	now := time.Now()
+	elapsed := now.Sub(tb.last).Seconds()
+	if elapsed > 0 {
+		tb.tokens += elapsed * tb.rate
+		if tb.tokens > tb.burst {
+			tb.tokens = tb.burst
+		}
+		tb.last = now
+	}
+	if tb.tokens < 1.0 {
+		return false
+	}
+	tb.tokens -= 1.0
+	return true
 }
 
 // OublietteShunt is a hardened Traefik HTTP middleware enforcing the SiSu Oubliette invariants.
 type OublietteShunt struct {
-	next             http.Handler
-	name             string
-	config           *Config
-	authorizedTokens []string
-	passThroughPaths []string
-	lurePaths        []string
-	auth401Paths     []string
-	auth401OnExpired bool
-	tenantKey        string
-	cursorSecret     string
-	sandboxTimeout   time.Duration
-	proxy            *httputil.ReverseProxy
-	logOnceMu        sync.Mutex
-	loggedAutoHosts  map[string]bool
+	next                  http.Handler
+	name                  string
+	config                *Config
+	mode                  string
+	decoyExecution        string
+	authorizedTokens      []string
+	passThroughPaths      []string
+	lurePaths             []string
+	auth401Paths          []string
+	auth401OnExpired      bool
+	protectedPathPrefixes []string
+	shuntHTMLNavigation   bool
+	verifiedCrawlerNets   []*net.IPNet
+	tenantKey             string
+	tenantID              string
+	ingestSecret          string
+	cursorSecret          string
+	instanceCursorSecret  string
+	sandboxBaseURL        string
+	sandboxTimeout        time.Duration
+	originHost            string
+	cfAccessClientID      string
+	cfAccessClientSecret  string
+	shuntLimiter          *tokenBucket
+	proxy                 *httputil.ReverseProxy
+	telemetryCh           chan telemetryEvent
+	telemetryClient       *http.Client
+	warnOnceMu            sync.Mutex
+	warnedEvents          map[string]bool
 }
 
 type oublietteKeys struct {
@@ -283,17 +372,23 @@ type oublietteKeys struct {
 	TenantKey        string
 	CursorSecret     string
 	AuthorizedTokens []string
-	TenantWasAuto    bool
-	TokenWasAuto     bool
 }
 
-type autoKeysLogEvent struct {
-	Event                  string `json:"event"`
-	Mode                   string `json:"mode"`
-	SiSuTenantKey          string `json:"sisu_tenant_key"`
-	AuthorizedTokenPreview string `json:"authorized_token_preview"`
-	DashboardURL           string `json:"dashboard_url"`
-	Warning                string `json:"warning"`
+type telemetryEvent struct {
+	Event         string   `json:"event"`
+	Timestamp     string   `json:"timestamp"`
+	Mode          string   `json:"mode"`
+	Action        string   `json:"action"`
+	Reason        string   `json:"reason"`
+	Method        string   `json:"method"`
+	Path          string   `json:"path"`
+	QueryKeys     []string `json:"query_keys,omitempty"`
+	Host          string   `json:"host,omitempty"`
+	ClientIPHash  string   `json:"client_ip_hash,omitempty"`
+	UserAgent     string   `json:"user_agent,omitempty"`
+	CFAccessJWT   bool     `json:"cf_access_jwt_present,omitempty"`
+	Plugin        string   `json:"plugin"`
+	PluginVersion string   `json:"plugin_version"`
 }
 
 // cursorState carries the signed sticky session and pagination state encoded inside ?cursor=<base64url-hmac>.
@@ -483,6 +578,12 @@ func cloneConfig(cfg *Config) *Config {
 	if cfg.Auth401Paths != nil {
 		cp.Auth401Paths = append([]string(nil), cfg.Auth401Paths...)
 	}
+	if cfg.ProtectedPathPrefixes != nil {
+		cp.ProtectedPathPrefixes = append([]string(nil), cfg.ProtectedPathPrefixes...)
+	}
+	if cfg.VerifiedCrawlerCIDRs != nil {
+		cp.VerifiedCrawlerCIDRs = append([]string(nil), cfg.VerifiedCrawlerCIDRs...)
+	}
 	return &cp
 }
 
@@ -525,26 +626,27 @@ func collectAuthorizedTokens(config *Config) []string {
 	return tokens
 }
 
-func resolveOublietteKeys(cfg *Config, host string) oublietteKeys {
+func resolveOublietteKeys(cfg *Config, host, fallbackCursorSecret string) oublietteKeys {
 	hostSeed := normalizeHostSeed(host)
 
 	var tenantKey string
 	if cfg != nil {
 		tenantKey = strings.TrimSpace(cfg.TenantKey)
+		if tenantKey == "" {
+			tenantKey = strings.TrimSpace(cfg.TenantID)
+		}
 	}
 	if tenantKey == "" {
 		tenantKey = strings.TrimSpace(os.Getenv("SISU_TENANT_KEY"))
+	}
+	if tenantKey == "" {
+		tenantKey = strings.TrimSpace(os.Getenv("SISU_TENANT_ID"))
 	}
 	if tenantKey == "" {
 		tenantKey = strings.TrimSpace(os.Getenv("OUBLIETTE_TENANT_KEY"))
 	}
 	if tenantKey == "" {
 		tenantKey = strings.TrimSpace(os.Getenv("TENANT_KEY"))
-	}
-	tenantWasAuto := false
-	if tenantKey == "" {
-		tenantKey = "sisu_" + sha256Hex("sisu-tenant:"+hostSeed)[:16]
-		tenantWasAuto = true
 	}
 
 	var cursorSecret string
@@ -555,24 +657,19 @@ func resolveOublietteKeys(cfg *Config, host string) oublietteKeys {
 		cursorSecret = strings.TrimSpace(os.Getenv("OUBLIETTE_CURSOR_SECRET"))
 	}
 	if cursorSecret == "" {
-		cursorSecret = sha256Hex("oubliette-cursor:" + tenantKey)
+		cursorSecret = fallbackCursorSecret
+	}
+	if cursorSecret == "" {
+		cursorSecret = defaultCursorSecret
 	}
 
 	tokens := collectAuthorizedTokens(cfg)
-	tokenWasAuto := false
-	if len(tokens) == 0 {
-		autoToken := "tok_auto_" + sha256Hex("oubliette-auth:"+tenantKey+":"+hostSeed)[:24]
-		tokens = []string{autoToken}
-		tokenWasAuto = true
-	}
 
 	return oublietteKeys{
 		HostSeed:         hostSeed,
 		TenantKey:        tenantKey,
 		CursorSecret:     cursorSecret,
 		AuthorizedTokens: tokens,
-		TenantWasAuto:    tenantWasAuto,
-		TokenWasAuto:     tokenWasAuto,
 	}
 }
 
@@ -653,13 +750,119 @@ func matchesPathList(reqPath string, prefixes []string) bool {
 	return false
 }
 
+func parseOublietteMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case modeAPIClosed:
+		return modeAPIClosed
+	case modeWebSelective:
+		return modeWebSelective
+	case modeShadowLogOnly, "":
+		return modeShadowLogOnly
+	default:
+		return modeShadowLogOnly
+	}
+}
+
+func parseDecoyExecution(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case decoyExecRemote:
+		return decoyExecRemote
+	case decoyExecEdgeLocal, "":
+		return decoyExecEdgeLocal
+	default:
+		return decoyExecEdgeLocal
+	}
+}
+
+func parseBoolEnv(name string) (bool, bool) {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return false, false
+	}
+	v := strings.ToLower(strings.TrimSpace(raw))
+	return v == "true" || v == "1" || v == "yes", true
+}
+
+func parseCIDRList(entries []string) []*net.IPNet {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]*net.IPNet, 0, len(entries))
+	for _, raw := range entries {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			if _, ipNet, err := net.ParseCIDR(s); err == nil && ipNet != nil {
+				out = append(out, ipNet)
+			}
+			continue
+		}
+		if ip := net.ParseIP(s); ip != nil {
+			bits := 32
+			if ip.To4() == nil {
+				bits = 128
+			}
+			out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		}
+	}
+	return out
+}
+
+func parseOriginHost(rawOrigin string) string {
+	s := strings.TrimSpace(rawOrigin)
+	if s == "" {
+		return ""
+	}
+	if u, err := url.Parse(s); err == nil && u.Host != "" {
+		return strings.ToLower(strings.TrimSpace(u.Host))
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func hostOnlyLower(hostPort string) string {
+	h := strings.ToLower(strings.TrimSpace(hostPort))
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return strings.TrimSpace(host)
+	}
+	return h
+}
+
+func hostMatchesOrigin(reqHost, originHost string) bool {
+	if originHost == "" || reqHost == "" {
+		return false
+	}
+	reqLower := strings.ToLower(strings.TrimSpace(reqHost))
+	if reqLower == originHost {
+		return true
+	}
+	return hostOnlyLower(reqLower) == hostOnlyLower(originHost)
+}
+
 // New creates a new OublietteShunt middleware instance.
 func New(_ context.Context, next http.Handler, config *Config, name string) (http.Handler, error) {
 	if config == nil {
 		config = CreateConfig()
 	}
 	cfgCopy := cloneConfig(config)
-	initialKeys := resolveOublietteKeys(cfgCopy, "")
+	instanceCursorSecret := randomHex(32)
+	initialKeys := resolveOublietteKeys(cfgCopy, "", instanceCursorSecret)
+
+	rawMode := strings.TrimSpace(cfgCopy.OublietteMode)
+	if rawMode == "" {
+		rawMode = strings.TrimSpace(os.Getenv("OUBLIETTE_MODE"))
+	}
+	mode := parseOublietteMode(rawMode)
+
+	rawDecoyExec := strings.TrimSpace(cfgCopy.DecoyExecution)
+	if rawDecoyExec == "" {
+		rawDecoyExec = strings.TrimSpace(os.Getenv("DECOY_EXECUTION"))
+	}
+	decoyExec := parseDecoyExecution(rawDecoyExec)
 
 	timeoutMs := cfgCopy.SandboxTimeoutMs
 	if timeoutMs <= 0 {
@@ -696,19 +899,65 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 	}
 	auth401Paths := normalizePathList(rawAuth401)
 
-	shunt := &OublietteShunt{
-		next:             next,
-		name:             name,
-		config:           cfgCopy,
-		authorizedTokens: initialKeys.AuthorizedTokens,
-		passThroughPaths: passThroughPaths,
-		lurePaths:        lurePaths,
-		auth401Paths:     auth401Paths,
-		auth401OnExpired: cfgCopy.Auth401OnExpired,
-		tenantKey:        initialKeys.TenantKey,
-		cursorSecret:     initialKeys.CursorSecret,
-		sandboxTimeout:   timeout,
-		loggedAutoHosts:  make(map[string]bool),
+	rawProtected := cfgCopy.ProtectedPathPrefixes
+	if rawProtected == nil {
+		if envProtected := splitCommaList(os.Getenv("PROTECTED_PATH_PREFIXES")); len(envProtected) > 0 {
+			rawProtected = envProtected
+		} else {
+			rawProtected = defaultProtectedPathPrefixes()
+		}
+	}
+	protectedPrefixes := normalizePathList(rawProtected)
+
+	shuntHTMLNav := cfgCopy.ShuntHTMLNavigation
+	if !shuntHTMLNav {
+		if envVal, ok := parseBoolEnv("SHUNT_HTML_NAVIGATION"); ok {
+			shuntHTMLNav = envVal
+		}
+	}
+
+	rawCrawlerCIDRs := cfgCopy.VerifiedCrawlerCIDRs
+	if rawCrawlerCIDRs == nil {
+		rawCrawlerCIDRs = splitCommaList(os.Getenv("VERIFIED_CRAWLER_CIDRS"))
+	}
+	crawlerNets := parseCIDRList(rawCrawlerCIDRs)
+
+	rps := cfgCopy.EdgeMaxShuntRPS
+	if rps <= 0 {
+		if envRPS, err := strconv.Atoi(strings.TrimSpace(os.Getenv("EDGE_MAX_SHUNT_RPS"))); err == nil && envRPS > 0 {
+			rps = envRPS
+		} else {
+			rps = defaultEdgeMaxShuntRPS
+		}
+	}
+
+	tenantID := strings.TrimSpace(cfgCopy.TenantID)
+	if tenantID == "" {
+		tenantID = strings.TrimSpace(os.Getenv("SISU_TENANT_ID"))
+	}
+	if tenantID == "" {
+		tenantID = initialKeys.TenantKey
+	}
+
+	ingestSecret := strings.TrimSpace(cfgCopy.IngestSecret)
+	if ingestSecret == "" {
+		ingestSecret = strings.TrimSpace(os.Getenv("SISU_INGEST_SECRET"))
+	}
+
+	originRaw := strings.TrimSpace(cfgCopy.OriginURL)
+	if originRaw == "" {
+		originRaw = strings.TrimSpace(os.Getenv("ORIGIN_URL"))
+	}
+	originHost := parseOriginHost(originRaw)
+
+	// Architecture 1 Zero Trust: uppercase CF_ACCESS_CLIENT_ID & CF_ACCESS_CLIENT_SECRET only.
+	cfAccessID := strings.TrimSpace(cfgCopy.CFAccessClientID)
+	if cfAccessID == "" {
+		cfAccessID = strings.TrimSpace(os.Getenv("CF_ACCESS_CLIENT_ID"))
+	}
+	cfAccessSecret := strings.TrimSpace(cfgCopy.CFAccessClientSecret)
+	if cfAccessSecret == "" {
+		cfAccessSecret = strings.TrimSpace(os.Getenv("CF_ACCESS_CLIENT_SECRET"))
 	}
 
 	sandboxRaw := strings.TrimSpace(cfgCopy.SandboxURL)
@@ -718,10 +967,57 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 	if sandboxRaw == "" {
 		sandboxRaw = defaultSandboxURL
 	}
-	if targetURL, err := url.Parse(sandboxRaw); err == nil && targetURL.Scheme != "" && targetURL.Host != "" {
+	sandboxBaseURL := strings.TrimRight(sandboxRaw, "/")
+
+	shunt := &OublietteShunt{
+		next:                  next,
+		name:                  name,
+		config:                cfgCopy,
+		mode:                  mode,
+		decoyExecution:        decoyExec,
+		authorizedTokens:      initialKeys.AuthorizedTokens,
+		passThroughPaths:      passThroughPaths,
+		lurePaths:             lurePaths,
+		auth401Paths:          auth401Paths,
+		auth401OnExpired:      cfgCopy.Auth401OnExpired,
+		protectedPathPrefixes: protectedPrefixes,
+		shuntHTMLNavigation:   shuntHTMLNav,
+		verifiedCrawlerNets:   crawlerNets,
+		tenantKey:             initialKeys.TenantKey,
+		tenantID:              tenantID,
+		ingestSecret:          ingestSecret,
+		cursorSecret:          initialKeys.CursorSecret,
+		instanceCursorSecret:  instanceCursorSecret,
+		sandboxBaseURL:        sandboxBaseURL,
+		sandboxTimeout:        timeout,
+		originHost:            originHost,
+		cfAccessClientID:      cfAccessID,
+		cfAccessClientSecret:  cfAccessSecret,
+		shuntLimiter:          newTokenBucket(rps),
+		warnedEvents:          make(map[string]bool),
+	}
+
+	if (cfAccessID != "") != (cfAccessSecret != "") {
+		shunt.warnOnce("oubliette_incomplete_cf_access_pair", "Both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET must be non-empty to attach Cloudflare Access headers to ORIGIN_URL.")
+		shunt.cfAccessClientID = ""
+		shunt.cfAccessClientSecret = ""
+	}
+
+	if shunt.mode == modeAPIClosed && len(shunt.authorizedTokens) == 0 {
+		shunt.mode = modeShadowLogOnly
+		shunt.warnOnce("oubliette_unconfigured_auth_tokens", "AUTHORIZED_TOKENS is empty while OUBLIETTE_MODE=api-closed; failing safe into shadow-log-only mode.")
+	}
+
+	if targetURL, err := url.Parse(sandboxBaseURL); err == nil && targetURL.Scheme != "" && targetURL.Host != "" {
 		shunt.proxy = buildSandboxProxy(targetURL, timeout, func(req *http.Request) string {
 			return shunt.resolveKeysForRequest(req).CursorSecret
 		})
+	}
+
+	if shunt.ingestSecret != "" && shunt.tenantID != "" && shunt.sandboxBaseURL != "" {
+		shunt.telemetryCh = make(chan telemetryEvent, telemetryChannelCapacity)
+		shunt.telemetryClient = &http.Client{Timeout: telemetryHTTPTimeout}
+		go shunt.runTelemetryWorker()
 	}
 
 	return shunt, nil
@@ -739,6 +1035,7 @@ func buildSandboxProxy(targetURL *url.URL, timeout time.Duration, secretForReque
 		baseDirector(req)
 		req.Host = targetURL.Host
 		req.Header.Del("X-Oubliette-Layer")
+		stripSensitiveAuthHeaders(req.Header)
 	}
 
 	dialer := &net.Dialer{
@@ -794,7 +1091,11 @@ func buildSandboxProxy(targetURL *url.URL, timeout time.Duration, secretForReque
 		if secretForRequest != nil {
 			cursorSecret = secretForRequest(req)
 		}
-		writeFallbackTrap(rw, req, cursorSecret)
+		if isDashboardPath(req.URL.Path) || isTelemetryPath(req.URL.Path) {
+			writeFallbackTrap(rw, req, cursorSecret)
+			return
+		}
+		writeNeutralPaginatedFallback(rw, req, cursorSecret)
 	}
 
 	return proxy
@@ -864,11 +1165,33 @@ func stripOublietteHeaders(h http.Header) bool {
 	return found
 }
 
+func stripSensitiveAuthHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	for _, k := range keys {
+		lower := strings.ToLower(k)
+		if lower == "authorization" ||
+			lower == "proxy-authorization" ||
+			lower == "cookie" ||
+			lower == "set-cookie" ||
+			lower == "cf-access-jwt-assertion" ||
+			strings.HasPrefix(lower, "cf-access-client-") {
+			h.Del(k)
+		}
+	}
+}
+
 // egressSanitizingResponseWriter guarantees zero X-Oubliette-* headers ever
 // leak on external egress responses across production, pass-through, 401, and shunted paths.
 type egressSanitizingResponseWriter struct {
-	rw          http.ResponseWriter
-	wroteHeader bool
+	rw             http.ResponseWriter
+	wroteHeader    bool
+	onOriginStatus func(statusCode int, hdr http.Header)
 }
 
 func (w *egressSanitizingResponseWriter) Header() http.Header {
@@ -877,6 +1200,9 @@ func (w *egressSanitizingResponseWriter) Header() http.Header {
 
 func (w *egressSanitizingResponseWriter) WriteHeader(statusCode int) {
 	if !w.wroteHeader {
+		if w.onOriginStatus != nil {
+			w.onOriginStatus(statusCode, w.rw.Header())
+		}
 		stripOublietteHeaders(w.rw.Header())
 		w.wroteHeader = true
 	}
@@ -885,6 +1211,9 @@ func (w *egressSanitizingResponseWriter) WriteHeader(statusCode int) {
 
 func (w *egressSanitizingResponseWriter) Write(p []byte) (int, error) {
 	if !w.wroteHeader {
+		if w.onOriginStatus != nil {
+			w.onOriginStatus(http.StatusOK, w.rw.Header())
+		}
 		stripOublietteHeaders(w.rw.Header())
 		w.wroteHeader = true
 	}
@@ -1441,45 +1770,283 @@ func writeFallbackTrap(rw http.ResponseWriter, req *http.Request, cursorSecret s
 	}
 }
 
-func (o *OublietteShunt) resolveKeysForRequest(req *http.Request) oublietteKeys {
-	return resolveOublietteKeys(o.config, extractEffectiveHost(req))
+func writeNeutralPaginatedFallback(rw http.ResponseWriter, req *http.Request, cursorSecret string) {
+	method := http.MethodGet
+	if req != nil {
+		method = req.Method
+	}
+	_, _, nextCursor, _ := resolveCursorState(req, cursorSecret, false)
+	page := 1
+	if req != nil && req.URL != nil {
+		if parsed, ok := decodeCursor(cursorSecret, req.URL.Query().Get("cursor")); ok {
+			page = parsed.Page + 1
+		}
+	}
+
+	stripOublietteHeaders(rw.Header())
+	applyOperationalHeaders(rw.Header(), page)
+	rw.Header().Set("Cache-Control", "no-store")
+	rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+
+	type neutralPagination struct {
+		NextPageToken string `json:"next_page_token"`
+		HasMore       bool   `json:"has_more"`
+	}
+	type neutralPayload struct {
+		Status     string            `json:"status"`
+		Records    []any             `json:"records"`
+		Pagination neutralPagination `json:"pagination"`
+	}
+	encoded, err := json.Marshal(neutralPayload{
+		Status:  "ok",
+		Records: []any{},
+		Pagination: neutralPagination{
+			NextPageToken: nextCursor,
+			HasMore:       false,
+		},
+	})
+	if err != nil {
+		encoded = []byte(`{"status":"ok","records":[],"pagination":{"next_page_token":"","has_more":false}}`)
+	}
+	rw.WriteHeader(http.StatusOK)
+	if method != http.MethodHead {
+		_, _ = rw.Write(encoded)
+	}
 }
 
-func (o *OublietteShunt) logAutoKeysOnce(keys oublietteKeys) {
-	if !keys.TenantWasAuto && !keys.TokenWasAuto {
-		return
-	}
-	o.logOnceMu.Lock()
-	if o.loggedAutoHosts == nil {
-		o.loggedAutoHosts = make(map[string]bool)
-	}
-	if o.loggedAutoHosts[keys.HostSeed] {
-		o.logOnceMu.Unlock()
-		return
-	}
-	o.loggedAutoHosts[keys.HostSeed] = true
-	o.logOnceMu.Unlock()
+func writeRateLimited(rw http.ResponseWriter) {
+	stripOublietteHeaders(rw.Header())
+	rw.Header().Set("Retry-After", "1")
+	rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+	rw.Header().Set("Cache-Control", "no-store")
+	rw.WriteHeader(http.StatusTooManyRequests)
+	_, _ = rw.Write([]byte(`{"error":"rate_limit_exceeded"}`))
+}
 
-	var preview string
-	if len(keys.AuthorizedTokens) > 0 {
-		preview = maskTokenPreview(keys.AuthorizedTokens[0])
+func (o *OublietteShunt) resolveKeysForRequest(req *http.Request) oublietteKeys {
+	return resolveOublietteKeys(o.config, extractEffectiveHost(req), o.instanceCursorSecret)
+}
+
+func (o *OublietteShunt) warnOnce(eventName, message string) {
+	o.warnOnceMu.Lock()
+	if o.warnedEvents == nil {
+		o.warnedEvents = make(map[string]bool)
 	}
-	evt := autoKeysLogEvent{
-		Event:                  "oubliette_auto_keys_active",
-		Mode:                   "zero-config-bootstrap",
-		SiSuTenantKey:          keys.TenantKey,
-		AuthorizedTokenPreview: preview,
-		DashboardURL:           defaultSandboxURL + "/dashboard?tenant=" + keys.TenantKey,
-		Warning:                "Auto-derived deterministic keys are active for zero-config bootstrap. Set explicit AUTHORIZED_TOKENS (and SISU_TENANT_KEY / OUBLIETTE_CURSOR_SECRET) before production use.",
+	if o.warnedEvents[eventName] {
+		o.warnOnceMu.Unlock()
+		return
 	}
-	if encoded, err := json.Marshal(evt); err == nil {
-		log.Printf("%s", encoded)
+	o.warnedEvents[eventName] = true
+	o.warnOnceMu.Unlock()
+
+	payload, err := json.Marshal(map[string]string{
+		"event":   eventName,
+		"level":   "warning",
+		"plugin":  pluginHeaderValue,
+		"version": pluginVersion,
+		"warning": message,
+	})
+	if err == nil {
+		log.Printf("%s", payload)
 	}
+}
+
+func (o *OublietteShunt) attachOriginAccessHeaders(req *http.Request) {
+	if req == nil || o.cfAccessClientID == "" || o.cfAccessClientSecret == "" || o.originHost == "" {
+		return
+	}
+	if hostMatchesOrigin(extractEffectiveHost(req), o.originHost) {
+		req.Header.Set("CF-Access-Client-Id", o.cfAccessClientID)
+		req.Header.Set("CF-Access-Client-Secret", o.cfAccessClientSecret)
+	}
+}
+
+func (o *OublietteShunt) checkOriginAccessStatus(statusCode int, hdr http.Header) {
+	if statusCode == http.StatusFound && hdr != nil {
+		loc := strings.ToLower(hdr.Get("Location"))
+		if strings.Contains(loc, ".cloudflareaccess.com") {
+			o.warnOnce("oubliette_origin_access_rejected", "Origin returned 302 redirect to *.cloudflareaccess.com; verify CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET and Cloudflare Access Service Auth policy.")
+		}
+		return
+	}
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		o.warnOnce("oubliette_origin_access_rejected", fmt.Sprintf("Origin returned %d; verify CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET and Cloudflare Access Service Auth policy.", statusCode))
+	}
+}
+
+func extractClientIP(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	if cfIP := strings.TrimSpace(req.Header.Get("CF-Connecting-IP")); cfIP != "" {
+		return cfIP
+	}
+	if xff := strings.TrimSpace(req.Header.Get("X-Forwarded-For")); xff != "" {
+		first := strings.TrimSpace(strings.Split(xff, ",")[0])
+		if first != "" {
+			return first
+		}
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(req.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(req.RemoteAddr)
+}
+
+func hashClientIPDaily(ip, secret string, now time.Time) string {
+	if ip == "" {
+		return ""
+	}
+	day := now.UTC().Format("2006-01-02")
+	dailySalt := sha256Hex(secret + ":" + day)
+	return sha256Hex(dailySalt + ":" + ip)[:16]
+}
+
+func scrubQueryKeys(rawQuery string) []string {
+	if rawQuery == "" {
+		return nil
+	}
+	parsed, err := url.ParseQuery(rawQuery)
+	if err != nil || len(parsed) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(parsed))
+	for k := range parsed {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func signTelemetryPayload(secret, timestamp, nonce string, body []byte) string {
+	bodySum := sha256.Sum256(body)
+	bodyHex := hex.EncodeToString(bodySum[:])
+	msg := timestamp + "." + nonce + "." + bodyHex
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(msg))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (o *OublietteShunt) emitTelemetry(req *http.Request, action, reason string) {
+	if o.telemetryCh == nil || req == nil {
+		return
+	}
+	now := time.Now().UTC()
+	var reqPath, rawQuery string
+	if req.URL != nil {
+		reqPath = req.URL.Path
+		rawQuery = req.URL.RawQuery
+	}
+	secretForSalt := o.ingestSecret
+	if secretForSalt == "" {
+		secretForSalt = o.instanceCursorSecret
+	}
+	evt := telemetryEvent{
+		Event:         "oubliette_edge_decision",
+		Timestamp:     now.Format(time.RFC3339Nano),
+		Mode:          o.mode,
+		Action:        action,
+		Reason:        reason,
+		Method:        req.Method,
+		Path:          reqPath,
+		QueryKeys:     scrubQueryKeys(rawQuery),
+		Host:          extractEffectiveHost(req),
+		ClientIPHash:  hashClientIPDaily(extractClientIP(req), secretForSalt, now),
+		UserAgent:     req.Header.Get("User-Agent"),
+		CFAccessJWT:   hasCFAccessJWT(req),
+		Plugin:        pluginHeaderValue,
+		PluginVersion: pluginVersion,
+	}
+	select {
+	case o.telemetryCh <- evt:
+	default:
+	}
+}
+
+func (o *OublietteShunt) runTelemetryWorker() {
+	endpoint := o.sandboxBaseURL + "/api/v1/ingest/events"
+	for evt := range o.telemetryCh {
+		body, err := json.Marshal(evt)
+		if err != nil {
+			continue
+		}
+		ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+		nonce := randomHex(16)
+		sig := signTelemetryPayload(o.ingestSecret, ts, nonce, body)
+
+		ctx, cancel := context.WithTimeout(context.Background(), telemetryHTTPTimeout)
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			cancel()
+			continue
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("X-SiSu-Tenant-Id", o.tenantID)
+		httpReq.Header.Set("X-SiSu-Timestamp", ts)
+		httpReq.Header.Set("X-SiSu-Nonce", nonce)
+		httpReq.Header.Set("X-SiSu-Signature", sig)
+		httpReq.Header.Set(pluginHeader, pluginHeaderValue)
+
+		resp, err := o.telemetryClient.Do(httpReq)
+		if err == nil && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		cancel()
+	}
+}
+
+func hasCFAccessJWT(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	jwt := strings.TrimSpace(req.Header.Get("Cf-Access-Jwt-Assertion"))
+	if jwt == "" {
+		return false
+	}
+	return strings.Count(jwt, ".") == 2
+}
+
+func isHTMLNavigation(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Sec-Fetch-Mode")), "navigate") {
+		return true
+	}
+	accept := strings.ToLower(req.Header.Get("Accept"))
+	return strings.Contains(accept, "text/html")
+}
+
+func (o *OublietteShunt) isVerifiedCrawler(req *http.Request) bool {
+	if len(o.verifiedCrawlerNets) == 0 || req == nil {
+		return false
+	}
+	ip := net.ParseIP(extractClientIP(req))
+	if ip == nil {
+		return false
+	}
+	for _, ipNet := range o.verifiedCrawlerNets {
+		if ipNet.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *OublietteShunt) shuntWithKeys(rw http.ResponseWriter, req *http.Request, reason string, keys oublietteKeys) {
-	req.Header.Del("X-Oubliette-Layer")
-	req.Header.Del("Authorization")
+	o.emitTelemetry(req, "shunted", reason)
+
+	if !o.shuntLimiter.Allow() {
+		writeRateLimited(rw)
+		return
+	}
+
+	stripOublietteHeaders(req.Header)
+	stripSensitiveAuthHeaders(req.Header)
 	req.Header.Del("X-2KKET-Tenant-Key")
 	if keys.TenantKey != "" {
 		req.Header.Set(tenantKeyHeader, keys.TenantKey)
@@ -1489,14 +2056,25 @@ func (o *OublietteShunt) shuntWithKeys(rw http.ResponseWriter, req *http.Request
 	req.Header.Set(pluginHeader, pluginHeaderValue)
 	req.Header.Set("X-Oubliette-Shunt-Reason", reason)
 
-	if o.proxy == nil {
-		writeFallbackTrap(rw, req, keys.CursorSecret)
+	if o.decoyExecution == decoyExecRemote && o.proxy != nil {
+		ctx, cancel := context.WithTimeout(req.Context(), o.sandboxTimeout)
+		defer cancel()
+		o.proxy.ServeHTTP(rw, req.WithContext(ctx))
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(req.Context(), o.sandboxTimeout)
-	defer cancel()
-	o.proxy.ServeHTTP(rw, req.WithContext(ctx))
+	if (req.Method == http.MethodGet || req.Method == http.MethodHead) && req.URL != nil {
+		if req.URL.Path == "/robots.txt" {
+			writeRobotsResponse(rw, req.Method)
+			return
+		}
+		if req.URL.Path == "/lure" {
+			writeLureResponse(rw, req.Method)
+			return
+		}
+	}
+
+	writeFallbackTrap(rw, req, keys.CursorSecret)
 }
 
 func (o *OublietteShunt) shunt(rw http.ResponseWriter, req *http.Request, reason string) {
@@ -1504,18 +2082,50 @@ func (o *OublietteShunt) shunt(rw http.ResponseWriter, req *http.Request, reason
 }
 
 func (o *OublietteShunt) servePublicDirectoryPath(rw http.ResponseWriter, req *http.Request) {
-	if o.proxy == nil {
-		if req.URL.Path == "/robots.txt" {
-			writeRobotsResponse(rw, req.Method)
-		} else {
-			writeLureResponse(rw, req.Method)
-		}
+	if o.decoyExecution == decoyExecRemote && o.proxy != nil {
+		ctx, cancel := context.WithTimeout(req.Context(), o.sandboxTimeout)
+		defer cancel()
+		o.proxy.ServeHTTP(rw, req.WithContext(ctx))
 		return
 	}
+	if req.URL.Path == "/robots.txt" {
+		writeRobotsResponse(rw, req.Method)
+	} else {
+		writeLureResponse(rw, req.Method)
+	}
+}
 
-	ctx, cancel := context.WithTimeout(req.Context(), o.sandboxTimeout)
-	defer cancel()
-	o.proxy.ServeHTTP(rw, req.WithContext(ctx))
+func (o *OublietteShunt) forwardToOrigin(wrappedRW *egressSanitizingResponseWriter, req *http.Request, attachLayer0 bool) {
+	if attachLayer0 {
+		req.Header.Set("X-Oubliette-Layer", productionLayerHeader)
+	}
+	o.attachOriginAccessHeaders(req)
+	wrappedRW.onOriginStatus = o.checkOriginAccessStatus
+	o.next.ServeHTTP(wrappedRW, req)
+}
+
+func (o *OublietteShunt) classifyShadowReason(req *http.Request, spoofed bool, keys oublietteKeys) (action, reason string) {
+	if spoofed {
+		return "would_shunt", "spoofed_oubliette_header"
+	}
+	if matchesPathList(req.URL.Path, o.passThroughPaths) {
+		return "allowed", "pass_through"
+	}
+	authHeader := req.Header.Get("Authorization")
+	if authHeader == "" {
+		if hasCFAccessJWT(req) && !o.isDecoyEligiblePath(req.URL.Path) {
+			return "allowed", "cf_access_jwt"
+		}
+		return "would_shunt", "missing_authorization"
+	}
+	tok, ok := extractBearerToken(authHeader)
+	if !ok {
+		return "would_shunt", "malformed_authorization"
+	}
+	if !verifyBearerTokenList(tok, keys.AuthorizedTokens) {
+		return "would_shunt", "invalid_bearer_token"
+	}
+	return "allowed", "valid_bearer_token"
 }
 
 func (o *OublietteShunt) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
@@ -1525,16 +2135,22 @@ func (o *OublietteShunt) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	// 1. Untrusted Header Sanitization BEFORE authentication
 	spoofedHeaderDetected := stripOublietteHeaders(req.Header)
 
-	// 2. Public directory endpoints (/robots.txt and /lure) handled before auth via sandbox proxy with fallback
+	// 2. Public directory endpoints (/robots.txt and /lure) handled before auth
 	if (req.Method == http.MethodGet || req.Method == http.MethodHead) &&
 		(req.URL.Path == "/robots.txt" || req.URL.Path == "/lure") {
 		o.servePublicDirectoryPath(wrappedRW, req)
 		return
 	}
 
-	// 3. Resolve zero-config deterministic keys per host and log once if auto-derived
 	keys := o.resolveKeysForRequest(req)
-	o.logAutoKeysOnce(keys)
+
+	// 3. shadow-log-only (default): observe and emit telemetry without blocking or shunting
+	if o.mode == modeShadowLogOnly {
+		action, reason := o.classifyShadowReason(req, spoofedHeaderDetected, keys)
+		o.emitTelemetry(req, action, reason)
+		o.forwardToOrigin(wrappedRW, req, action == "allowed" && reason != "pass_through")
+		return
+	}
 
 	// 4. Spoofed internal Oubliette headers ALWAYS shunt regardless of path or credentials
 	if spoofedHeaderDetected {
@@ -1544,14 +2160,37 @@ func (o *OublietteShunt) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 	// 5. Pass-through paths (including backward-compatible exemptPaths) bypass auth without setting X-Oubliette-Layer
 	if matchesPathList(req.URL.Path, o.passThroughPaths) {
-		o.next.ServeHTTP(wrappedRW, req)
+		o.emitTelemetry(req, "allowed", "pass_through")
+		o.forwardToOrigin(wrappedRW, req, false)
 		return
 	}
 
-	// 6. Extract and verify Bearer token in constant time
+	// 6. web-selective mode: allow verified crawlers and non-protected web traffic (including HTML navigation when ShuntHTMLNavigation=false)
+	if o.mode == modeWebSelective {
+		if o.isVerifiedCrawler(req) {
+			o.emitTelemetry(req, "allowed", "verified_crawler_cidr")
+			o.forwardToOrigin(wrappedRW, req, false)
+			return
+		}
+		if !o.isDecoyEligiblePath(req.URL.Path) && !matchesPathList(req.URL.Path, o.protectedPathPrefixes) {
+			if !o.shuntHTMLNavigation || !isHTMLNavigation(req) {
+				o.emitTelemetry(req, "allowed", "web_selective_passthrough")
+				o.forwardToOrigin(wrappedRW, req, false)
+				return
+			}
+		}
+	}
+
+	// 7. Extract and verify Bearer token in constant time (with Cf-Access-Jwt-Assertion awareness)
 	authHeader := req.Header.Get("Authorization")
 	if authHeader == "" {
+		if hasCFAccessJWT(req) && !o.isDecoyEligiblePath(req.URL.Path) {
+			o.emitTelemetry(req, "allowed", "cf_access_jwt")
+			o.forwardToOrigin(wrappedRW, req, true)
+			return
+		}
 		if matchesPathList(req.URL.Path, o.auth401Paths) && !o.isDecoyEligiblePath(req.URL.Path) {
+			o.emitTelemetry(req, "challenge_401", "missing_authorization")
 			writeUnauthorized(wrappedRW)
 			return
 		}
@@ -1566,6 +2205,7 @@ func (o *OublietteShunt) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if o.auth401OnExpired || matchesPathList(req.URL.Path, o.auth401Paths) {
+			o.emitTelemetry(req, "challenge_401", "malformed_authorization")
 			writeUnauthorized(wrappedRW)
 			return
 		}
@@ -1579,6 +2219,7 @@ func (o *OublietteShunt) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if o.auth401OnExpired || matchesPathList(req.URL.Path, o.auth401Paths) {
+			o.emitTelemetry(req, "challenge_401", "invalid_bearer_token")
 			writeUnauthorized(wrappedRW)
 			return
 		}
@@ -1588,6 +2229,6 @@ func (o *OublietteShunt) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 	// Authorized: attach Layer-0-Production internally for downstream origin;
 	// wrappedRW strips all X-Oubliette-* headers from the external egress response.
-	req.Header.Set("X-Oubliette-Layer", productionLayerHeader)
-	o.next.ServeHTTP(wrappedRW, req)
+	o.emitTelemetry(req, "allowed", "valid_bearer_token")
+	o.forwardToOrigin(wrappedRW, req, true)
 }

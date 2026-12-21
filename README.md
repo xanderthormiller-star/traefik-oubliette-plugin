@@ -1,14 +1,24 @@
-# Traefik Oubliette Edge Shunt Plugin
+# Traefik Oubliette Edge Shunt Plugin (`v1.5.0`)
 
-A Traefik v3 HTTP middleware plugin implementing **Oubliette** Layer-0 / Layer-1 edge authentication and silent tar-pit shunting. Approved Bearer requests pass through to your upstream origin with `X-Oubliette-Layer: Layer-0-Production` (stripped on egress), while unauthenticated or rogue requests receive a normal `200 OK` and are silently routed to `https://sandbox.getoubliette.com`.
+A Yaegi-compatible Traefik v3 HTTP middleware plugin implementing **Oubliette** Layer-0 / Layer-1 edge authentication and silent tar-pit shunting (stdlib-only, zero `unsafe` or `syscall`). Approved agents pass through to your upstream origin with `X-Oubliette-Layer: Layer-0-Production` (stripped on egress), while unauthenticated or rogue agents receive an ordinary `200 OK` and are diverted to a tar pit they cannot escape.
 
-## Features
+## What's New in v1.5.0
 
-- **Zero-Config Deterministic Key Derivation (`v1.3.0`)**: Works out-of-the-box with zero configuration by deterministically deriving a host-scoped `sisu_<16-hex>` tenant key, `cursorSecret`, and `tok_auto_<24-hex>` Bearer token, logging the active keys and dashboard URL once per host.
-- **Constant-Time Multi-Token Auth**: Validates `Authorization: Bearer <token>` against `authorizedTokens`, `authorizedToken`, `expectedToken`, or `AUTHORIZED_TOKENS` / `AUTHORIZED_TOKEN` / `OUBLIETTE_BEARER_TOKEN` using SHA-256 digests and `crypto/subtle.ConstantTimeCompare`.
-- **Anti-Spoofing Header Sanitisation**: Strips incoming `X-Oubliette-*` headers before auth and strips outgoing `X-Oubliette-*` headers on every response. Requests carrying spoofed `X-Oubliette-*` headers are always shunted with `200 OK`.
-- **Legitimate-User 401 Refresh Support**: Segment-aware `passThroughPaths` (`/health`, `/ready`, `/.well-known`, `/auth/refresh`, `/login`) bypass auth cleanly; expired or malformed tokens on non-lure paths return `401 Unauthorized` with RFC 6750 `WWW-Authenticate` when `auth401OnExpired: true`.
-- **Fail-Closed Decoy Fallback**: Proxies shunted traffic to `https://sandbox.getoubliette.com` with `X-SiSu-Tenant-Key`, falling back to route-shaped decoys (`/dashboard`, `/telemetry`, or paginated JSON with HMAC `?cursor=` tokens) if the sandbox is unreachable or returns non-`200`.
+- **Zero Predictable Auth Defaults & Fail-Safe Mode**: Removed `tok_auto_*` bootstrap token generation. `OublietteMode` (`OUBLIETTE_MODE`) now defaults to `"shadow-log-only"` (observe and emit telemetry without blocking). If `OUBLIETTE_MODE="api-closed"` is set while `AUTHORIZED_TOKENS` is empty, the plugin fails safe into `"shadow-log-only"` with a single deduplicated `oubliette_unconfigured_auth_tokens` warning.
+- **`web-selective` Mode & `Cf-Access-Jwt-Assertion` Awareness**: Added `"web-selective"` mode with `ProtectedPathPrefixes` (default `"/api/"`), `ShuntHTMLNavigation: false`, `VerifiedCrawlerCIDRs`, and `Cf-Access-Jwt-Assertion` awareness for Zero Trust deployments.
+- **Architecture 1 Zero Trust Origin Isolation**: Optional uppercase `CF_ACCESS_CLIENT_ID` & `CF_ACCESS_CLIENT_SECRET` are attached **only** on verified `ORIGIN_URL` host match when both are non-empty, stripped before `SANDBOX_URL` shunts, and emit deduplicated warnings on incomplete pairs or origin `302 -> *.cloudflareaccess.com` / `401` / `403` responses.
+- **O(1) Edge-Local Polymorphic Decoys & Rate Limiter**: `DecoyExecution` defaults to `"edge-local"` (optional `"remote"` to `SANDBOX_URL`), serving domain-rotated polymorphic JSON + `crypto/hmac` SHA-256 `?cursor=<base64url-hmac>`, route-shaped `/dashboard` & `/telemetry`, neutral paginated fallback (`{"status":"ok","records":[],"pagination":{"next_page_token":"...","has_more":false}}`) on upstream timeout/error, and a bounded `EdgeMaxShuntRPS` token-bucket rate limiter.
+- **PII Scrubber & Signed Async Telemetry**: Strips `Cookie`, `Set-Cookie`, `Authorization`, `Proxy-Authorization`, `CF-Access-Client-*`, request body, and raw query values (retaining sorted query keys only), hashes client IPs with a daily-rotated salt, and sends bounded async telemetry (`POST <SANDBOX_URL>/api/v1/ingest/events`) signed with `X-SiSu-Tenant-Id`, `X-SiSu-Timestamp`, `X-SiSu-Nonce`, and `X-SiSu-Signature` = HMAC-SHA256(`SISU_INGEST_SECRET`, `timestamp + "." + nonce + "." + bodySha256`).
+
+## Generate Production Secrets (CSPRNG)
+
+Generate cryptographically random secrets before enabling `api-closed` or `web-selective`:
+
+```bash
+export AUTHORIZED_TOKENS="$(openssl rand -hex 32)"
+export OUBLIETTE_CURSOR_SECRET="$(openssl rand -hex 32)"
+export SISU_INGEST_SECRET="$(openssl rand -hex 32)"
+```
 
 ## Static Traefik Configuration
 
@@ -19,12 +29,10 @@ experimental:
   plugins:
     oubliette:
       moduleName: github.com/xanderthormiller-star/traefik-oubliette-plugin
-      version: v1.3.0
+      version: v1.5.0
 ```
 
 ## Docker Compose (Dynamic Config)
-
-Mount `traefik-live.yml` (or your dynamic config file) into Traefik:
 
 ```yaml
 # docker-compose.yml
@@ -35,14 +43,16 @@ services:
       - "--providers.file.filename=/etc/traefik/dynamic.yml"
       - "--entrypoints.web.address=:80"
       - "--experimental.plugins.oubliette.moduleName=github.com/xanderthormiller-star/traefik-oubliette-plugin"
-      - "--experimental.plugins.oubliette.version=v1.3.0"
+      - "--experimental.plugins.oubliette.version=v1.5.0"
     ports:
       - "80:80"
     volumes:
       - ./dynamic.yml:/etc/traefik/dynamic.yml:ro
     environment:
-      - OUBLIETTE_BEARER_TOKEN=${OUBLIETTE_BEARER_TOKEN}
-      - SISU_TENANT_KEY=${SISU_TENANT_KEY}
+      - OUBLIETTE_MODE=api-closed
+      - AUTHORIZED_TOKENS=${AUTHORIZED_TOKENS}
+      - SISU_TENANT_ID=${SISU_TENANT_ID}
+      - SISU_INGEST_SECRET=${SISU_INGEST_SECRET}
 ```
 
 ```yaml
@@ -61,20 +71,27 @@ http:
     oubliette-shunt:
       plugin:
         oubliette:
+          oublietteMode: "api-closed"
+          decoyExecution: "edge-local"
+          edgeMaxShuntRPS: 100
           authorizedTokens:
-            - "${OUBLIETTE_BEARER_TOKEN}"
+            - "${AUTHORIZED_TOKENS}"
           passThroughPaths:
             - "/health"
             - "/ready"
             - "/.well-known"
             - "/auth/refresh"
             - "/login"
+          protectedPathPrefixes:
+            - "/api/"
+          shuntHTMLNavigation: false
           lurePaths:
             - "/api/v1/export/records"
             - "/api/v1/internal/keys"
             - "/api/v1/admin/ledger"
           auth401OnExpired: true
-          tenantKey: "${SISU_TENANT_KEY}"
+          tenantID: "${SISU_TENANT_ID}"
+          ingestSecret: "${SISU_INGEST_SECRET}"
           sandboxURL: "https://sandbox.getoubliette.com"
           sandboxTimeoutMs: 4500
 
@@ -85,85 +102,62 @@ http:
           - url: "http://app:8080"
 ```
 
-## Kubernetes (`Middleware` CRD)
+## Zero Trust (Architecture 1)
 
-```yaml
-apiVersion: traefik.io/v1alpha1
-kind: Middleware
-metadata:
-  name: oubliette-shunt
-  namespace: default
-spec:
-  plugin:
-    oubliette:
-      authorizedTokens:
-        - "replace-with-your-bearer-token"
-      passThroughPaths:
-        - "/health"
-        - "/ready"
-        - "/.well-known"
-        - "/auth/refresh"
-        - "/login"
-      lurePaths:
-        - "/api/v1/export/records"
-        - "/api/v1/internal/keys"
-        - "/api/v1/admin/ledger"
-      auth401OnExpired: true
-      tenantKey: "replace-with-your-tenant-key"
-      sandboxURL: "https://sandbox.getoubliette.com"
-      sandboxTimeoutMs: 4500
-```
+Putting an inbound Cloudflare Access login policy in front of your public Traefik edge intercepts requests and returns `HTTP/2 302` (redirecting to your Access login domain) **before the Oubliette middleware runs**. That breaks `401` token refresh flows and prevents Oubliette from inspecting or shunting unauthenticated agent traffic.
 
-## Zero-Config Bootstrap (`v1.3.0`)
+**Architecture 1** keeps the public edge free of Access login gates and places Cloudflare Access on your Layer-0 origin, with Traefik authenticating to the origin via a Service Token:
 
-If `tenantKey`, `cursorSecret`, or `authorizedTokens` (and their environment variables) are left blank, the plugin deterministically derives host-scoped keys from the normalized request host (falling back to `os.Hostname()`):
+1. **Protect the Layer-0 origin, not the public edge**: Place your Cloudflare Access application on `ORIGIN_URL` (`https://origin-internal.example.com` or a Cloudflare Tunnel) while leaving the public Traefik entrypoint open to Oubliette.
+2. **Configure uppercase Service Token credentials**: Set `ORIGIN_URL`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET` (uppercase only). Oubliette attaches `CF-Access-Client-Id` and `CF-Access-Client-Secret` **only** when the request host matches `ORIGIN_URL`, and strips incoming `CF-Access-Client-*` and `Cf-Access-Jwt-Assertion` headers before any `SANDBOX_URL` shunt.
 
-- `SISU_TENANT_KEY`: `sisu_<sha256("sisu-tenant:" + hostSeed)[:16]>`
-- `OUBLIETTE_CURSOR_SECRET`: `sha256("oubliette-cursor:" + tenantKey)`
-- `AUTHORIZED_TOKENS`: `tok_auto_<sha256("oubliette-auth:" + tenantKey + ":" + hostSeed)[:24]>`
+> **October 5, 2026 note:** Zero Trust organizations created on or after **October 5, 2026**—or existing organizations enabling **Strict service token authentication** under **Zero Trust → Access controls → Access settings → Manage service tokens**—return `401` or `403` rather than `302` for unauthorized origin requests, and only **Service Auth** policies can authorize those Service Token requests.
 
-When auto-derived keys are active, the plugin logs a single JSON bootstrap notice per host (`event: "oubliette_auto_keys_active"`) with `sisu_tenant_key`, `authorized_token_preview`, and `dashboard_url`.
+## How Oubliette Differs from Cloudflare AI Labyrinth
 
-> **Production Warning**: Zero-config auto-derived tokens are intended for instant local/staging bootstrap only. Always configure explicit `AUTHORIZED_TOKENS` (and `SISU_TENANT_KEY` / `OUBLIETTE_CURSOR_SECRET`) before exposing production workloads.
+Cloudflare **AI Labyrinth** is an HTML link-graph honeypot designed to trap web scrapers that ignore `robots.txt` and follow hidden `<a href>` links on public websites. **Oubliette** solves a different problem: protecting **authenticated APIs and agent endpoints** at the edge using constant-time Bearer/JWT verification, `401` token-refresh preservation for legitimate clients, silent `200 OK` shunting into polymorphic JSON/cursor decoys, and signed PII-scrubbed telemetry. Both can coexist cleanly.
 
 ## Configuration Reference
 
 | Field | Env Fallback | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `authorizedTokens` | `AUTHORIZED_TOKENS`, `AUTHORIZED_TOKEN` (comma-separated) | Auto-derived `tok_auto_...` | Active Layer-0 Bearer secrets (supports key rotation) |
-| `authorizedToken` | — | `""` | Single-token alias merged into `authorizedTokens` |
+| `oublietteMode` | `OUBLIETTE_MODE` | `"shadow-log-only"` | `"shadow-log-only"`, `"api-closed"`, or `"web-selective"` |
+| `authorizedTokens` | `AUTHORIZED_TOKENS`, `AUTHORIZED_TOKEN` | `[]` | Active Layer-0 Bearer secrets (supports key rotation) |
 | `expectedToken` | `OUBLIETTE_BEARER_TOKEN` | `""` | Single-token fallback merged into `authorizedTokens` |
-| `passThroughPaths` | `PASS_THROUGH_PATHS` (comma-separated) | `["/health", "/ready", "/.well-known", "/auth/refresh", "/login"]` | Segment-aware paths bypassing auth after header sanitisation |
-| `exemptPaths` | — | `[]` | Alias merged into `passThroughPaths` |
-| `lurePaths` | `LURE_PATHS` (comma-separated) | `["/api/v1/export/records", "/api/v1/internal/keys", "/api/v1/admin/ledger"]` | Trap paths that always shunt with `200 OK` |
-| `auth401Paths` | `AUTH_401_PATHS` (comma-separated) | `[]` | Non-lure paths returning `401` even when `Authorization` is missing |
+| `passThroughPaths` | `PASS_THROUGH_PATHS` | `["/health", "/ready", "/.well-known", "/auth/refresh", "/login"]` | Segment-aware paths bypassing auth after header sanitisation |
+| `protectedPathPrefixes` | `PROTECTED_PATH_PREFIXES` | `["/api/"]` | Path prefixes enforced in `web-selective` mode |
+| `shuntHTMLNavigation` | `SHUNT_HTML_NAVIGATION` | `false` | Whether `web-selective` shunts unauthenticated HTML navigation |
+| `verifiedCrawlerCIDRs` | `VERIFIED_CRAWLER_CIDRS` | `[]` | CIDR list of verified crawlers allowed through in `web-selective` |
+| `lurePaths` | `LURE_PATHS` | `["/api/v1/export/records", "/api/v1/internal/keys", "/api/v1/admin/ledger"]` | Trap paths that always shunt with `200 OK` |
+| `auth401Paths` | `AUTH_401_PATHS` | `[]` | Non-lure paths returning `401` when `Authorization` is missing |
 | `auth401OnExpired` | — | `true` | Return `401 Unauthorized` on expired/malformed tokens on non-lure paths |
-| `tenantKey` | `SISU_TENANT_KEY`, `OUBLIETTE_TENANT_KEY`, `TENANT_KEY` | Auto-derived `sisu_...` | Tenant key sent to the sandbox as `X-SiSu-Tenant-Key` |
-| `cursorSecret` | `OUBLIETTE_CURSOR_SECRET` | `sha256("oubliette-cursor:" + tenantKey)` | HMAC-SHA256 signing key for `?cursor=` pagination tokens |
-| `sandboxURL` | `SANDBOX_URL` | `"https://sandbox.getoubliette.com"` | Centralised Layer-1 sandbox URL |
+| `decoyExecution` | `DECOY_EXECUTION` | `"edge-local"` | `"edge-local"` (O(1) local decoys) or `"remote"` (`SANDBOX_URL` proxy) |
+| `edgeMaxShuntRPS` | `EDGE_MAX_SHUNT_RPS` | `100` | Token-bucket rate limit (requests/sec) for shunted traffic |
+| `tenantID` / `tenantKey` | `SISU_TENANT_ID`, `SISU_TENANT_KEY` | `""` | Tenant identifier for signed telemetry and sandbox headers |
+| `ingestSecret` | `SISU_INGEST_SECRET` | `""` | HMAC-SHA256 signing secret for async telemetry (`X-SiSu-Signature`) |
+| `cursorSecret` | `OUBLIETTE_CURSOR_SECRET` | Per-instance CSPRNG | HMAC-SHA256 signing key for `?cursor=` pagination tokens |
+| `sandboxURL` | `SANDBOX_URL` | `"https://sandbox.getoubliette.com"` | Centralised Layer-1 sandbox & telemetry ingest URL |
 | `sandboxTimeoutMs` | — | `4500` | Upstream sandbox timeout in milliseconds |
+| `originURL` | `ORIGIN_URL` | `""` | Verified Layer-0 origin URL for Architecture 1 Access headers |
+| `cfAccessClientId` | `CF_ACCESS_CLIENT_ID` | `""` | Uppercase-only Cloudflare Access Service Token Client ID |
+| `cfAccessClientSecret` | `CF_ACCESS_CLIENT_SECRET` | `""` | Uppercase-only Cloudflare Access Service Token Client Secret |
 
-## How to View Your Live GUI Dashboard
+## Live GUI Dashboard & Quota
 
-1. **Hosted Sandbox Dashboard**: Open your tenant-scoped live GUI in a browser at:
-   ```text
-   https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_KEY>
-   ```
-   Track your **Hits Left** in real time against your Oubliette Developer (Free) tier quota (**50,000 (`50k`) hits/month**). Make sure `tenantKey` (or `SISU_TENANT_KEY`) is configured so shunted requests forward `X-SiSu-Tenant-Key` and `X-SiSu-Plugin: traefik-plugin` to the sandbox.
-2. **Raw Telemetry JSON Polling**: Query the `/telemetry` endpoint directly (with your `X-SiSu-Tenant-Key` header or `?tenant=<YOUR_SISU_TENANT_KEY>`) to inspect live metrics and JSON telemetry feeds:
-   ```bash
-   curl -s -H "X-SiSu-Tenant-Key: <YOUR_SISU_TENANT_KEY>" https://sandbox.getoubliette.com/telemetry
-   ```
-3. **Local Development Dashboard**: When running the local Oubliette sandbox or edge gateway locally on port `8000`, open:
-   ```text
-   http://localhost:8000/dashboard
-   ```
+Open your tenant-scoped live GUI in a browser at:
+
+```text
+https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_ID>
+```
+
+Track your **Hits Left** in real time against your Oubliette Developer (Free) tier quota (**50,000** hits/month).
 
 ## Testing
 
 ```bash
-go test -race -v ./...
+go vet ./... && go test -race -v ./...
 ```
 
 ## Support & Contact
-For any comments, suggestions or help, please email xanderthor@sisuworldwide.com
+
+For feedback, suggestions, and help, please email [XanderThor@sisuworldwide.com](mailto:XanderThor@sisuworldwide.com).

@@ -70,6 +70,21 @@ func TestCreateConfigDefaults(t *testing.T) {
 	if cfg.SandboxTimeoutMs != 4500 {
 		t.Fatalf("expected default SandboxTimeoutMs=4500, got %d", cfg.SandboxTimeoutMs)
 	}
+	if cfg.OublietteMode != modeShadowLogOnly {
+		t.Fatalf("expected default OublietteMode=%q, got %q", modeShadowLogOnly, cfg.OublietteMode)
+	}
+	if cfg.DecoyExecution != decoyExecEdgeLocal {
+		t.Fatalf("expected default DecoyExecution=%q, got %q", decoyExecEdgeLocal, cfg.DecoyExecution)
+	}
+	if cfg.ShuntHTMLNavigation {
+		t.Fatalf("expected default ShuntHTMLNavigation=false, got true")
+	}
+	if !reflect.DeepEqual(cfg.ProtectedPathPrefixes, []string{"/api/"}) {
+		t.Fatalf("expected default ProtectedPathPrefixes=[/api/], got %v", cfg.ProtectedPathPrefixes)
+	}
+	if cfg.EdgeMaxShuntRPS != defaultEdgeMaxShuntRPS {
+		t.Fatalf("expected default EdgeMaxShuntRPS=%d, got %d", defaultEdgeMaxShuntRPS, cfg.EdgeMaxShuntRPS)
+	}
 	if !cfg.Auth401OnExpired {
 		t.Fatalf("expected default Auth401OnExpired=true, got false")
 	}
@@ -93,7 +108,8 @@ func TestTenantKeyEnvPrecedence(t *testing.T) {
 		t.Setenv("OUBLIETTE_TENANT_KEY", "env-oubliette")
 		t.Setenv("TENANT_KEY", "env-generic")
 
-		mw, err := New(context.Background(), origin, &Config{TenantKey: "cfg-tenant"}, "oubliette")
+		mw, err := New(context.Background(), origin, &Config{
+		OublietteMode: modeAPIClosed,TenantKey: "cfg-tenant"}, "oubliette")
 		if err != nil {
 			t.Fatalf("New() error = %v", err)
 		}
@@ -153,9 +169,8 @@ func TestTenantKeyEnvPrecedence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New() error = %v", err)
 		}
-		want := "sisu_" + sha256Hex("sisu-tenant:"+normalizeHostSeed(""))[:16]
-		if got := mw.(*OublietteShunt).tenantKey; got != want {
-			t.Fatalf("expected deterministic tenantKey=%q, got %q", want, got)
+		if got := mw.(*OublietteShunt).tenantKey; got != "" {
+			t.Fatalf("expected empty default tenantKey, got %q", got)
 		}
 	})
 }
@@ -204,6 +219,8 @@ func TestValidBearerTokenPassesToLayer0Production(t *testing.T) {
 	})
 
 	cfg := &Config{
+		OublietteMode: modeAPIClosed,
+		DecoyExecution: decoyExecRemote,
 		ExpectedToken:    "valid-secret-token",
 		TenantKey:        "tenant-test-01",
 		SandboxURL:       sandbox.URL,
@@ -250,6 +267,7 @@ func TestMultipleRotatedAuthorizedTokensPassToLayer0(t *testing.T) {
 		})
 
 		cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
 		cfg.AuthorizedTokens = []string{"token-v1", "Bearer token-v2"}
 		cfg.AuthorizedToken = "token-v3"
 		cfg.SandboxURL = sandbox.URL
@@ -291,6 +309,7 @@ func TestMultipleRotatedAuthorizedTokensPassToLayer0(t *testing.T) {
 		})
 
 		cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
 		cfg.SandboxURL = sandbox.URL
 
 		mw, err := New(context.Background(), origin, cfg, "oubliette")
@@ -335,6 +354,8 @@ func TestPassThroughPathsBypassAuthWithoutTrapping(t *testing.T) {
 	})
 
 	cfg := CreateConfig()
+	cfg.OublietteMode = modeAPIClosed
+	cfg.DecoyExecution = decoyExecRemote
 	cfg.AuthorizedTokens = []string{"valid-secret-token"}
 	cfg.ExemptPaths = []string{"/legacy-status/*"}
 	cfg.SandboxURL = sandbox.URL
@@ -418,6 +439,8 @@ func TestExpiredOrInvalidTokenReturns401OnNonLurePath(t *testing.T) {
 	})
 
 	cfg := CreateConfig()
+	cfg.OublietteMode = modeAPIClosed
+	cfg.DecoyExecution = decoyExecRemote
 	cfg.AuthorizedTokens = []string{"valid-secret-token"}
 	cfg.Auth401Paths = []string{"/api/v1/session"}
 	cfg.SandboxURL = sandbox.URL
@@ -498,6 +521,8 @@ func TestInvalidTokenOnLurePathsAlwaysShuntsWith200(t *testing.T) {
 	})
 
 	cfg := CreateConfig()
+	cfg.OublietteMode = modeAPIClosed
+	cfg.DecoyExecution = decoyExecRemote
 	cfg.AuthorizedTokens = []string{"valid-secret-token"}
 	cfg.Auth401Paths = []string{"/api/v1/export/records"} // lure paths must still shunt even if listed in auth401Paths
 	cfg.TenantKey = "tenant-sisu-lure-01"
@@ -593,6 +618,8 @@ func TestMissingAndInvalidAuthorizationSilentlyShuntToSandbox(t *testing.T) {
 			})
 
 			cfg := &Config{
+		OublietteMode: modeAPIClosed,
+		DecoyExecution: decoyExecRemote,
 				ExpectedToken:    "valid-secret-token",
 				TenantKey:        "test-tenant-key",
 				SandboxURL:       sandbox.URL,
@@ -676,6 +703,8 @@ func TestHeaderSpoofingIsStrippedAndShunted(t *testing.T) {
 			})
 
 			cfg := CreateConfig()
+			cfg.OublietteMode = modeAPIClosed
+			cfg.DecoyExecution = decoyExecRemote
 			cfg.ExpectedToken = "valid-secret-token"
 			cfg.TenantKey = "test-tenant-key"
 			cfg.SandboxURL = sandbox.URL
@@ -1017,6 +1046,8 @@ func TestSandboxUnreachableAndTimeoutFailClosedToPolymorphicDecoy(t *testing.T) 
 		})
 
 		cfg := &Config{
+		OublietteMode: modeAPIClosed,
+		DecoyExecution: decoyExecRemote,
 			ExpectedToken:    "valid-secret-token",
 			TenantKey:        "test-tenant-key",
 			CursorSecret:     "test-hmac-secret",
@@ -1043,7 +1074,7 @@ func TestSandboxUnreachableAndTimeoutFailClosedToPolymorphicDecoy(t *testing.T) 
 			t.Fatalf("unexpected Cache-Control: got %q", got)
 		}
 		assertNoOublietteEgressHeaders(t, rec.Header())
-		assertValidPolymorphicDecoyJSON(t, rec.Body.Bytes(), "test-hmac-secret")
+		assertValidNeutralPaginatedFallbackJSON(t, rec.Body.Bytes(), "test-hmac-secret")
 	})
 
 	t.Run("sandbox_timeout", func(t *testing.T) {
@@ -1058,6 +1089,8 @@ func TestSandboxUnreachableAndTimeoutFailClosedToPolymorphicDecoy(t *testing.T) 
 		})
 
 		cfg := &Config{
+		OublietteMode: modeAPIClosed,
+		DecoyExecution: decoyExecRemote,
 			ExpectedToken:    "valid-secret-token",
 			TenantKey:        "test-tenant-key",
 			CursorSecret:     "test-hmac-secret",
@@ -1078,7 +1111,7 @@ func TestSandboxUnreachableAndTimeoutFailClosedToPolymorphicDecoy(t *testing.T) 
 			t.Fatalf("expected fail-closed 200 OK on sandbox timeout, got %d", rec.Code)
 		}
 		assertNoOublietteEgressHeaders(t, rec.Header())
-		assertValidPolymorphicDecoyJSON(t, rec.Body.Bytes(), "test-hmac-secret")
+		assertValidNeutralPaginatedFallbackJSON(t, rec.Body.Bytes(), "test-hmac-secret")
 	})
 
 	t.Run("sandbox_non_200_suppressed", func(t *testing.T) {
@@ -1093,6 +1126,8 @@ func TestSandboxUnreachableAndTimeoutFailClosedToPolymorphicDecoy(t *testing.T) 
 		})
 
 		cfg := &Config{
+		OublietteMode: modeAPIClosed,
+		DecoyExecution: decoyExecRemote,
 			ExpectedToken:    "valid-secret-token",
 			TenantKey:        "test-tenant-key",
 			CursorSecret:     "test-hmac-secret",
@@ -1113,7 +1148,7 @@ func TestSandboxUnreachableAndTimeoutFailClosedToPolymorphicDecoy(t *testing.T) 
 			t.Fatalf("expected fail-closed 200 OK when sandbox returns 502, got %d", rec.Code)
 		}
 		assertNoOublietteEgressHeaders(t, rec.Header())
-		assertValidPolymorphicDecoyJSON(t, rec.Body.Bytes(), "test-hmac-secret")
+		assertValidNeutralPaginatedFallbackJSON(t, rec.Body.Bytes(), "test-hmac-secret")
 	})
 }
 
@@ -1142,6 +1177,8 @@ func TestRobotsAndLureProxiedAndFallback(t *testing.T) {
 		})
 
 		cfg := &Config{
+		OublietteMode: modeAPIClosed,
+		DecoyExecution: decoyExecRemote,
 			ExpectedToken:    "valid-secret-token",
 			TenantKey:        "test-tenant-key",
 			SandboxURL:       sandbox.URL,
@@ -1197,6 +1234,8 @@ func TestRobotsAndLureProxiedAndFallback(t *testing.T) {
 			t.Fatalf("origin must not be called")
 		})
 		cfg := &Config{
+		OublietteMode: modeAPIClosed,
+		DecoyExecution: decoyExecRemote,
 			ExpectedToken:    "valid-secret-token",
 			TenantKey:        "test-tenant-key",
 			SandboxURL:       unreachableURL,
@@ -1250,6 +1289,7 @@ func TestCursorSecretPrecedence(t *testing.T) {
 	t.Run("config_overrides_env_and_tenant", func(t *testing.T) {
 		t.Setenv("OUBLIETTE_CURSOR_SECRET", "env-cursor-secret")
 		mw, err := New(context.Background(), origin, &Config{
+		OublietteMode: modeAPIClosed,
 			TenantKey:    "tenant-key",
 			CursorSecret: "cfg-cursor-secret",
 		}, "oubliette")
@@ -1264,6 +1304,7 @@ func TestCursorSecretPrecedence(t *testing.T) {
 	t.Run("env_overrides_tenant", func(t *testing.T) {
 		t.Setenv("OUBLIETTE_CURSOR_SECRET", "env-cursor-secret")
 		mw, err := New(context.Background(), origin, &Config{
+		OublietteMode: modeAPIClosed,
 			TenantKey: "tenant-key",
 		}, "oubliette")
 		if err != nil {
@@ -1274,17 +1315,19 @@ func TestCursorSecretPrecedence(t *testing.T) {
 		}
 	})
 
-	t.Run("falls_back_to_tenant_key", func(t *testing.T) {
+	t.Run("falls_back_to_csprng_instance_secret", func(t *testing.T) {
 		t.Setenv("OUBLIETTE_CURSOR_SECRET", "")
 		mw, err := New(context.Background(), origin, &Config{
-			TenantKey: "tenant-fallback-key",
+			OublietteMode: modeAPIClosed,
+			TenantKey:     "tenant-fallback-key",
 		}, "oubliette")
 		if err != nil {
 			t.Fatalf("New() error = %v", err)
 		}
-		want := sha256Hex("oubliette-cursor:tenant-fallback-key")
-		if got := mw.(*OublietteShunt).cursorSecret; got != want {
-			t.Fatalf("expected cursorSecret=%q, got %q", want, got)
+		got := mw.(*OublietteShunt).cursorSecret
+		predictable := sha256Hex("oubliette-cursor:tenant-fallback-key")
+		if len(got) != 64 || got == predictable {
+			t.Fatalf("expected 64-char CSPRNG cursorSecret distinct from predictable hash, got %q", got)
 		}
 	})
 }
@@ -1375,6 +1418,7 @@ func TestOpaqueHMACCursorGenerationAndStickyPagination(t *testing.T) {
 	})
 
 	cfg := &Config{
+		OublietteMode:    modeAPIClosed,
 		ExpectedToken:    "valid-secret-token",
 		TenantKey:        "tenant-cursor-test",
 		CursorSecret:     secret,
@@ -1479,6 +1523,7 @@ func TestPolymorphicBusinessDomainSchemaRotationAndZeroStaticTrapKeys(t *testing
 
 	secret := "poly-schema-secret"
 	cfg := &Config{
+		OublietteMode:    modeAPIClosed,
 		ExpectedToken:    "valid-secret-token",
 		TenantKey:        "tenant-poly-01",
 		CursorSecret:     secret,
@@ -1572,6 +1617,8 @@ func TestRouteShapedDashboardAndTelemetryDecoys(t *testing.T) {
 		})
 
 		cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
+		cfg.DecoyExecution = decoyExecRemote
 		cfg.AuthorizedTokens = []string{"valid-secret-token"}
 		cfg.Auth401Paths = []string{"/dashboard", "/telemetry"} // route-shaped decoys still shunt even if listed in auth401Paths
 		cfg.CursorSecret = secret
@@ -1659,6 +1706,8 @@ func TestRouteShapedDashboardAndTelemetryDecoys(t *testing.T) {
 		})
 
 		cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
+		cfg.DecoyExecution = decoyExecRemote
 		cfg.AuthorizedTokens = []string{"valid-secret-token"}
 		cfg.CursorSecret = secret
 		cfg.TenantKey = "tenant-route-fallback"
@@ -1893,6 +1942,7 @@ func TestStage3OperationalHeadersHostRegionAndArbitraryPathVariation(t *testing.
 	})
 
 	cfg := CreateConfig()
+	cfg.OublietteMode = modeAPIClosed
 	cfg.AuthorizedTokens = []string{"valid-secret-token"}
 	cfg.CursorSecret = "stage3-go-secret"
 	cfg.SandboxURL = errSandbox.URL
@@ -1967,6 +2017,7 @@ func TestArbitraryPathsAlwaysReturn200PathScopedPaginatedDecoys(t *testing.T) {
 	})
 
 	cfg := CreateConfig()
+	cfg.OublietteMode = modeAPIClosed
 	cfg.AuthorizedTokens = []string{"valid-secret-token"}
 	cfg.Auth401OnExpired = false
 	cfg.CursorSecret = "arbitrary-path-secret"
@@ -2052,6 +2103,7 @@ func TestAuth401OnExpiredFalseSilentlyShuntsForgedBearerTokensWith200(t *testing
 	})
 
 	cfg := CreateConfig()
+		cfg.OublietteMode = modeAPIClosed
 	cfg.AuthorizedTokens = []string{"test-token-only"}
 	cfg.Auth401OnExpired = false
 	cfg.CursorSecret = "silent-shunt-secret"
@@ -2184,6 +2236,7 @@ func TestStage3MultiHopPaginationContinuityAllSchemas(t *testing.T) {
 
 	secret := "stage3-continuity-secret"
 	cfg := CreateConfig()
+	cfg.OublietteMode = modeAPIClosed
 	cfg.AuthorizedTokens = []string{"valid-secret-token"}
 	cfg.CursorSecret = secret
 	cfg.SandboxURL = errSandbox.URL
@@ -2339,233 +2392,492 @@ func TestStage3MultiHopPaginationContinuityAllSchemas(t *testing.T) {
 	})
 }
 
-func TestZeroConfigDeterministicKeyDerivation(t *testing.T) {
-	clearKeyEnvs := func(t *testing.T) {
-		t.Helper()
-		for _, k := range []string{
-			"SISU_TENANT_KEY", "OUBLIETTE_TENANT_KEY", "TENANT_KEY",
-			"OUBLIETTE_CURSOR_SECRET",
-			"AUTHORIZED_TOKENS", "AUTHORIZED_TOKEN", "OUBLIETTE_BEARER_TOKEN",
-		} {
-			t.Setenv(k, "")
-		}
+
+func assertValidNeutralPaginatedFallbackJSON(t *testing.T, body []byte, cursorSecret string) {
+	t.Helper()
+	var payload struct {
+		Status     string `json:"status"`
+		Records    []any  `json:"records"`
+		Pagination struct {
+			NextPageToken string `json:"next_page_token"`
+			HasMore       bool   `json:"has_more"`
+		} `json:"pagination"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("failed to decode neutral paginated fallback JSON: %v (%s)", err, string(body))
+	}
+	if payload.Status != "ok" {
+		t.Fatalf("expected status=ok, got %q", payload.Status)
+	}
+	if payload.Records == nil || len(payload.Records) != 0 {
+		t.Fatalf("expected empty records array [], got %#v", payload.Records)
+	}
+	if payload.Pagination.HasMore {
+		t.Fatalf("expected pagination.has_more=false")
+	}
+	if _, ok := decodeCursor(cursorSecret, payload.Pagination.NextPageToken); !ok {
+		t.Fatalf("expected valid HMAC next_page_token, got %q", payload.Pagination.NextPageToken)
+	}
+}
+
+func clearKeyEnvs(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"OUBLIETTE_MODE", "DECOY_EXECUTION",
+		"AUTHORIZED_TOKENS", "AUTHORIZED_TOKEN", "OUBLIETTE_BEARER_TOKEN",
+		"SISU_TENANT_KEY", "SISU_TENANT_ID", "OUBLIETTE_TENANT_KEY", "TENANT_KEY",
+		"SISU_INGEST_SECRET", "OUBLIETTE_CURSOR_SECRET",
+		"ORIGIN_URL", "CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET",
+		"PROTECTED_PATH_PREFIXES", "SHUNT_HTML_NAVIGATION", "VERIFIED_CRAWLER_CIDRS",
+		"EDGE_MAX_SHUNT_RPS",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestV150DefaultShadowLogOnlyMode(t *testing.T) {
+	clearKeyEnvs(t)
+
+	originCalls := 0
+	var originLayer string
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originCalls++
+		originLayer = r.Header.Get("X-Oubliette-Layer")
+		w.Header().Set("X-Oubliette-Leak", "must-be-stripped")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"origin":true}`))
+	})
+
+	mw, err := New(context.Background(), origin, &Config{}, "oubliette")
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if mw.(*OublietteShunt).mode != modeShadowLogOnly {
+		t.Fatalf("expected default mode=%q, got %q", modeShadowLogOnly, mw.(*OublietteShunt).mode)
 	}
 
-	t.Run("empty_config_deterministic_derivation_and_host_normalization", func(t *testing.T) {
-		clearKeyEnvs(t)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+	req.Header.Set("X-Oubliette-Layer", "Spoofed-Layer")
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
 
-		k1 := resolveOublietteKeys(&Config{}, "Api.Example.COM:8443\r\n")
-		k2 := resolveOublietteKeys(&Config{}, "api.example.com.")
+	if rec.Code != http.StatusOK || originCalls != 1 {
+		t.Fatalf("shadow-log-only must pass through to origin; code=%d calls=%d", rec.Code, originCalls)
+	}
+	if originLayer != "" {
+		t.Fatalf("spoofed X-Oubliette-Layer must be stripped before origin, got %q", originLayer)
+	}
+	assertNoOublietteEgressHeaders(t, rec.Header())
+}
 
-		if k1.HostSeed != "api.example.com" {
-			t.Fatalf("expected normalized hostSeed=api.example.com, got %q", k1.HostSeed)
-		}
-		if !k1.TenantWasAuto || !k1.TokenWasAuto {
-			t.Fatalf("expected TenantWasAuto=true and TokenWasAuto=true, got %+v", k1)
-		}
-		wantTenant := "sisu_" + sha256Hex("sisu-tenant:api.example.com")[:16]
-		if k1.TenantKey != wantTenant {
-			t.Fatalf("expected TenantKey=%q, got %q", wantTenant, k1.TenantKey)
-		}
-		wantCursor := sha256Hex("oubliette-cursor:" + wantTenant)
-		if k1.CursorSecret != wantCursor {
-			t.Fatalf("expected CursorSecret=%q, got %q", wantCursor, k1.CursorSecret)
-		}
-		wantToken := "tok_auto_" + sha256Hex("oubliette-auth:"+wantTenant+":api.example.com")[:24]
-		if len(k1.AuthorizedTokens) != 1 || k1.AuthorizedTokens[0] != wantToken {
-			t.Fatalf("expected AuthorizedTokens=[%q], got %v", wantToken, k1.AuthorizedTokens)
-		}
-		if !reflect.DeepEqual(k1, k2) {
-			t.Fatalf("expected cross-call consistency for equivalent hosts:\nk1=%+v\nk2=%+v", k1, k2)
-		}
+func TestV150APIClosedEmptyTokensFailsSafeToShadowLogOnly(t *testing.T) {
+	clearKeyEnvs(t)
+	t.Setenv("OUBLIETTE_MODE", "api-closed")
 
-		// Empty host falls back to os.Hostname()
-		kEmpty := resolveOublietteKeys(&Config{}, "")
-		if kEmpty.HostSeed == "" || !strings.HasPrefix(kEmpty.TenantKey, "sisu_") {
-			t.Fatalf("expected non-empty hostname fallback and sisu_ tenant key, got %+v", kEmpty)
-		}
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(origOut)
+
+	originCalls := 0
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originCalls++
+		w.WriteHeader(http.StatusOK)
 	})
 
-	t.Run("explicit_secret_overrides_and_comma_splitting", func(t *testing.T) {
-		clearKeyEnvs(t)
-		t.Setenv("SISU_TENANT_KEY", "tenant-env-explicit")
-		t.Setenv("OUBLIETTE_CURSOR_SECRET", "cursor-env-explicit")
-		t.Setenv("AUTHORIZED_TOKEN", " tok_a , , Bearer tok_b , ")
+	mw, err := New(context.Background(), origin, &Config{}, "oubliette")
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	shunt := mw.(*OublietteShunt)
+	if shunt.mode != modeShadowLogOnly {
+		t.Fatalf("expected fail-safe mode=%q when AUTHORIZED_TOKENS is empty, got %q", modeShadowLogOnly, shunt.mode)
+	}
+	if len(shunt.authorizedTokens) != 0 {
+		t.Fatalf("expected zero predictable/auto tokens, got %v", shunt.authorizedTokens)
+	}
 
-		keys := resolveOublietteKeys(&Config{}, "service.internal:9000")
-		if keys.TenantWasAuto || keys.TokenWasAuto {
-			t.Fatalf("expected TenantWasAuto=false and TokenWasAuto=false when explicit secrets set, got %+v", keys)
+	for i := 0; i < 3; i++ {
+		rec := httptest.NewRecorder()
+		mw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 pass-through in fail-safe mode, got %d", rec.Code)
 		}
-		if keys.TenantKey != "tenant-env-explicit" {
-			t.Fatalf("expected TenantKey=tenant-env-explicit, got %q", keys.TenantKey)
-		}
-		if keys.CursorSecret != "cursor-env-explicit" {
-			t.Fatalf("expected CursorSecret=cursor-env-explicit, got %q", keys.CursorSecret)
-		}
-		wantTokens := []string{"tok_a", "tok_b"}
-		if !reflect.DeepEqual(keys.AuthorizedTokens, wantTokens) {
-			t.Fatalf("expected AuthorizedTokens=%v, got %v", wantTokens, keys.AuthorizedTokens)
-		}
+	}
+	if originCalls != 3 {
+		t.Fatalf("expected 3 origin calls in fail-safe shadow-log-only mode, got %d", originCalls)
+	}
+	logOutput := buf.String()
+	if strings.Count(logOutput, "oubliette_unconfigured_auth_tokens") != 1 {
+		t.Fatalf("expected exactly 1 deduplicated warning oubliette_unconfigured_auth_tokens, got %q", logOutput)
+	}
+	if strings.Contains(logOutput, "tok_auto_") {
+		t.Fatalf("must never generate tok_auto_* tokens, got %q", logOutput)
+	}
+}
+
+func TestV150WebSelectiveMode(t *testing.T) {
+	clearKeyEnvs(t)
+
+	originCalls := 0
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originCalls++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("origin-ok"))
 	})
 
-	t.Run("log_once_per_host_deduplication", func(t *testing.T) {
-		clearKeyEnvs(t)
+	cfg := &Config{
+		OublietteMode:        modeWebSelective,
+		AuthorizedTokens:     []string{"valid-web-token"},
+		Auth401OnExpired:     true,
+		VerifiedCrawlerCIDRs: []string{"198.51.100.0/24"},
+		ShuntHTMLNavigation:  false,
+	}
+	mw, err := New(context.Background(), origin, cfg, "oubliette")
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
 
-		var buf bytes.Buffer
-		prevOut := log.Writer()
-		prevFlags := log.Flags()
-		log.SetOutput(&buf)
-		log.SetFlags(0)
-		defer func() {
-			log.SetOutput(prevOut)
-			log.SetFlags(prevFlags)
-		}()
+	// 1. Non-protected HTML navigation passes through without auth
+	reqHTML := httptest.NewRequest(http.MethodGet, "/pricing", nil)
+	reqHTML.Header.Set("Accept", "text/html,application/xhtml+xml")
+	recHTML := httptest.NewRecorder()
+	mw.ServeHTTP(recHTML, reqHTML)
+	if recHTML.Code != http.StatusOK || originCalls != 1 {
+		t.Fatalf("expected /pricing HTML nav to pass through; code=%d calls=%d", recHTML.Code, originCalls)
+	}
 
+	// 2. Protected /api/ prefix without auth shunts with 200 OK decoy
+	reqAPI := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+	recAPI := httptest.NewRecorder()
+	mw.ServeHTTP(recAPI, reqAPI)
+	if recAPI.Code != http.StatusOK || originCalls != 1 {
+		t.Fatalf("expected unauthenticated /api/v1/orders to shunt; code=%d calls=%d", recAPI.Code, originCalls)
+	}
+	assertValidPolymorphicDecoyJSON(t, recAPI.Body.Bytes(), mw.(*OublietteShunt).cursorSecret)
+
+	// 3. Protected /api/ prefix with valid Bearer token reaches origin
+	reqAuth := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+	reqAuth.Header.Set("Authorization", "Bearer valid-web-token")
+	recAuth := httptest.NewRecorder()
+	mw.ServeHTTP(recAuth, reqAuth)
+	if recAuth.Code != http.StatusOK || originCalls != 2 {
+		t.Fatalf("expected valid Bearer on /api/v1/orders to reach origin; code=%d calls=%d", recAuth.Code, originCalls)
+	}
+
+	// 4. VerifiedCrawlerCIDRs bypasses shunt even on /api/ path
+	reqCrawler := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+	reqCrawler.Header.Set("CF-Connecting-IP", "198.51.100.42")
+	recCrawler := httptest.NewRecorder()
+	mw.ServeHTTP(recCrawler, reqCrawler)
+	if recCrawler.Code != http.StatusOK || originCalls != 3 {
+		t.Fatalf("expected verified crawler CIDR to reach origin; code=%d calls=%d", recCrawler.Code, originCalls)
+	}
+
+	// 5. ShuntHTMLNavigation=true shunts unauthenticated HTML navigation
+	cfgHTMLShunt := &Config{
+		OublietteMode:       modeWebSelective,
+		AuthorizedTokens:    []string{"valid-web-token"},
+		ShuntHTMLNavigation: true,
+	}
+	mwHTMLShunt, err := New(context.Background(), origin, cfgHTMLShunt, "oubliette")
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	reqNav := httptest.NewRequest(http.MethodGet, "/docs", nil)
+	reqNav.Header.Set("Accept", "text/html")
+	recNav := httptest.NewRecorder()
+	mwHTMLShunt.ServeHTTP(recNav, reqNav)
+	if recNav.Code != http.StatusOK || originCalls != 3 {
+		t.Fatalf("expected ShuntHTMLNavigation=true to shunt HTML nav; code=%d calls=%d", recNav.Code, originCalls)
+	}
+}
+
+func TestV150CFAccessJWTAwareness(t *testing.T) {
+	clearKeyEnvs(t)
+
+	originCalls := 0
+	var originLayer string
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originCalls++
+		originLayer = r.Header.Get("X-Oubliette-Layer")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mw, err := New(context.Background(), origin, &Config{
+		OublietteMode:    modeAPIClosed,
+		AuthorizedTokens: []string{"api-token"},
+	}, "oubliette")
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+	req.Header.Set("Cf-Access-Jwt-Assertion", "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig")
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || originCalls != 1 || originLayer != productionLayerHeader {
+		t.Fatalf("expected Cf-Access-Jwt-Assertion to pass to origin with Layer-0-Production; code=%d calls=%d layer=%q", rec.Code, originCalls, originLayer)
+	}
+	assertNoOublietteEgressHeaders(t, rec.Header())
+}
+
+func TestV150Architecture1ZeroTrustOriginIsolation(t *testing.T) {
+	clearKeyEnvs(t)
+
+	t.Run("attaches_only_on_origin_host_match_and_strips_on_shunt", func(t *testing.T) {
+		t.Setenv("ORIGIN_URL", "https://api.internal.example.com")
+		t.Setenv("CF_ACCESS_CLIENT_ID", "access-id-123")
+		t.Setenv("CF_ACCESS_CLIENT_SECRET", "access-secret-456")
+
+		var gotAccessID, gotAccessSecret string
 		origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAccessID = r.Header.Get("CF-Access-Client-Id")
+			gotAccessSecret = r.Header.Get("CF-Access-Client-Secret")
 			w.WriteHeader(http.StatusOK)
 		})
-		cfg := CreateConfig()
-		cfg.SandboxURL = ""
-		mw, err := New(context.Background(), origin, cfg, "oubliette")
-		if err != nil {
-			t.Fatalf("New() error = %v", err)
-		}
-		// Disable proxy so test never makes network calls
-		mw.(*OublietteShunt).proxy = nil
 
-		for i := 0; i < 3; i++ {
-			req := httptest.NewRequest(http.MethodGet, "/api/v1/items", nil)
-			req.Host = "alpha.example.com:8080"
-			mw.ServeHTTP(httptest.NewRecorder(), req)
-		}
-		for i := 0; i < 2; i++ {
-			req := httptest.NewRequest(http.MethodGet, "/api/v1/items", nil)
-			req.Host = "beta.example.com"
-			mw.ServeHTTP(httptest.NewRecorder(), req)
-		}
-
-		lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-		if len(lines) != 2 {
-			t.Fatalf("expected exactly 2 log-once lines (one per host), got %d:\n%s", len(lines), buf.String())
-		}
-
-		var ev1, ev2 autoKeysLogEvent
-		if err := json.Unmarshal([]byte(lines[0]), &ev1); err != nil {
-			t.Fatalf("failed to parse first log JSON: %v (%s)", err, lines[0])
-		}
-		if err := json.Unmarshal([]byte(lines[1]), &ev2); err != nil {
-			t.Fatalf("failed to parse second log JSON: %v (%s)", err, lines[1])
-		}
-		alphaKeys := resolveOublietteKeys(cfg, "alpha.example.com")
-		if ev1.Event != "oubliette_auto_keys_active" || ev1.Mode != "zero-config-bootstrap" {
-			t.Fatalf("unexpected event/mode in log: %+v", ev1)
-		}
-		if ev1.SiSuTenantKey != alphaKeys.TenantKey {
-			t.Fatalf("expected sisu_tenant_key=%q, got %q", alphaKeys.TenantKey, ev1.SiSuTenantKey)
-		}
-		if ev1.DashboardURL != "https://sandbox.getoubliette.com/dashboard?tenant="+alphaKeys.TenantKey {
-			t.Fatalf("unexpected dashboard_url=%q", ev1.DashboardURL)
-		}
-		if ev1.AuthorizedTokenPreview == "" || strings.Contains(ev1.AuthorizedTokenPreview, alphaKeys.AuthorizedTokens[0]) {
-			t.Fatalf("expected masked authorized_token_preview, got %q", ev1.AuthorizedTokenPreview)
-		}
-		if ev1.Warning == "" {
-			t.Fatalf("expected non-empty warning in log event")
-		}
-		if ev2.SiSuTenantKey == ev1.SiSuTenantKey {
-			t.Fatalf("expected distinct tenant keys for alpha vs beta hosts")
-		}
-
-		// Explicit tenant + explicit token must not emit auto-key log
-		buf.Reset()
-		explicitCfg := CreateConfig()
-		explicitCfg.TenantKey = "explicit-tenant"
-		explicitCfg.AuthorizedTokens = []string{"explicit-token"}
-		mwExplicit, err := New(context.Background(), origin, explicitCfg, "oubliette")
-		if err != nil {
-			t.Fatalf("New() error = %v", err)
-		}
-		mwExplicit.(*OublietteShunt).proxy = nil
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/items", nil)
-		req.Host = "gamma.example.com"
-		mwExplicit.ServeHTTP(httptest.NewRecorder(), req)
-		if buf.Len() != 0 {
-			t.Fatalf("expected zero auto-key logs when explicit tenant and token are set, got %q", buf.String())
-		}
-	})
-
-	t.Run("zero_config_valid_invalid_missing_bearer_routing_and_header_sanitization", func(t *testing.T) {
-		clearKeyEnvs(t)
-
-		var sandboxTenant, sandboxPlugin string
+		var sandboxAccessID, sandboxAccessSecret, sandboxJWT string
 		sandbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			sandboxTenant = r.Header.Get("X-SiSu-Tenant-Key")
-			sandboxPlugin = r.Header.Get("X-SiSu-Plugin")
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("X-Oubliette-Layer", "Layer-3-KillZone")
+			sandboxAccessID = r.Header.Get("CF-Access-Client-Id")
+			sandboxAccessSecret = r.Header.Get("CF-Access-Client-Secret")
+			sandboxJWT = r.Header.Get("Cf-Access-Jwt-Assertion")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"shunted":true}`))
+			_, _ = w.Write([]byte(`{"ok":true}`))
 		}))
 		defer sandbox.Close()
 
-		var originLayer string
-		originCalls := 0
-		origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			originCalls++
-			originLayer = r.Header.Get("X-Oubliette-Layer")
-			w.Header().Set("X-Oubliette-Internal", "leak-attempt")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		})
-
-		cfg := CreateConfig()
-		cfg.SandboxURL = sandbox.URL
-		mw, err := New(context.Background(), origin, cfg, "oubliette")
+		mw, err := New(context.Background(), origin, &Config{
+			OublietteMode:    modeAPIClosed,
+			DecoyExecution:   decoyExecRemote,
+			AuthorizedTokens: []string{"valid-token"},
+			SandboxURL:       sandbox.URL,
+		}, "oubliette")
 		if err != nil {
 			t.Fatalf("New() error = %v", err)
 		}
 
-		derived := resolveOublietteKeys(cfg, "zero.example.com:8080")
-
-		// 1. Valid auto-derived Bearer token routes to origin
-		reqValid := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
-		reqValid.Host = "zero.example.com:8080"
-		reqValid.Header.Set("Authorization", "Bearer "+derived.AuthorizedTokens[0])
-		recValid := httptest.NewRecorder()
-		mw.ServeHTTP(recValid, reqValid)
-
-		if recValid.Code != http.StatusOK || originCalls != 1 || originLayer != productionLayerHeader {
-			t.Fatalf("expected valid auto-derived token to pass to origin; code=%d calls=%d layer=%q", recValid.Code, originCalls, originLayer)
+		// Matching ORIGIN_URL host attaches Access service token
+		reqMatch := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+		reqMatch.Host = "api.internal.example.com"
+		reqMatch.Header.Set("Authorization", "Bearer valid-token")
+		mw.ServeHTTP(httptest.NewRecorder(), reqMatch)
+		if gotAccessID != "access-id-123" || gotAccessSecret != "access-secret-456" {
+			t.Fatalf("expected CF-Access-Client-* on matching ORIGIN_URL host, got id=%q secret=%q", gotAccessID, gotAccessSecret)
 		}
-		assertNoOublietteEgressHeaders(t, recValid.Header())
 
-		// 2. Invalid Bearer token on non-lure path returns 401 (Auth401OnExpired: true)
-		reqInvalid := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
-		reqInvalid.Host = "zero.example.com:8080"
-		reqInvalid.Header.Set("Authorization", "Bearer wrong-token")
-		recInvalid := httptest.NewRecorder()
-		mw.ServeHTTP(recInvalid, reqInvalid)
+		// Mismatched host does NOT attach Access service token
+		gotAccessID, gotAccessSecret = "", ""
+		reqMismatch := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+		reqMismatch.Host = "other.example.com"
+		reqMismatch.Header.Set("Authorization", "Bearer valid-token")
+		mw.ServeHTTP(httptest.NewRecorder(), reqMismatch)
+		if gotAccessID != "" || gotAccessSecret != "" {
+			t.Fatalf("must NOT attach CF-Access-Client-* on mismatched host, got id=%q secret=%q", gotAccessID, gotAccessSecret)
+		}
 
-		if recInvalid.Code != http.StatusUnauthorized || originCalls != 1 {
-			t.Fatalf("expected 401 on invalid token; code=%d calls=%d", recInvalid.Code, originCalls)
+		// Shunt strips incoming CF-Access-Client-* and Cf-Access-Jwt-Assertion before SANDBOX_URL
+		reqShunt := httptest.NewRequest(http.MethodGet, "/api/v1/export/records", nil)
+		reqShunt.Host = "api.internal.example.com"
+		reqShunt.Header.Set("CF-Access-Client-Id", "incoming-client-id")
+		reqShunt.Header.Set("CF-Access-Client-Secret", "incoming-client-secret")
+		reqShunt.Header.Set("Cf-Access-Jwt-Assertion", "a.b.c")
+		mw.ServeHTTP(httptest.NewRecorder(), reqShunt)
+		if sandboxAccessID != "" || sandboxAccessSecret != "" || sandboxJWT != "" {
+			t.Fatalf("sandbox shunt must strip CF-Access-* headers, got id=%q secret=%q jwt=%q", sandboxAccessID, sandboxAccessSecret, sandboxJWT)
 		}
-		assertNoOublietteEgressHeaders(t, recInvalid.Header())
-
-		// 3. Missing Authorization shunts to sandbox with X-SiSu-Tenant-Key & X-SiSu-Plugin
-		reqMissing := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
-		reqMissing.Host = "zero.example.com:8080"
-		recMissing := httptest.NewRecorder()
-		mw.ServeHTTP(recMissing, reqMissing)
-
-		if recMissing.Code != http.StatusOK || originCalls != 1 {
-			t.Fatalf("expected 200 OK shunt on missing auth; code=%d calls=%d", recMissing.Code, originCalls)
-		}
-		if sandboxTenant != derived.TenantKey {
-			t.Fatalf("expected X-SiSu-Tenant-Key=%q, got %q", derived.TenantKey, sandboxTenant)
-		}
-		if sandboxPlugin != "traefik-plugin" {
-			t.Fatalf("expected X-SiSu-Plugin=traefik-plugin, got %q", sandboxPlugin)
-		}
-		assertNoOublietteEgressHeaders(t, recMissing.Header())
 	})
+
+	t.Run("incomplete_pair_and_origin_302_401_warnings_deduplicated", func(t *testing.T) {
+		var buf bytes.Buffer
+		origOut := log.Writer()
+		log.SetOutput(&buf)
+		defer log.SetOutput(origOut)
+
+		t.Setenv("CF_ACCESS_CLIENT_ID", "only-id-no-secret")
+		t.Setenv("CF_ACCESS_CLIENT_SECRET", "")
+		t.Setenv("ORIGIN_URL", "https://api.internal.example.com")
+
+		origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "https://myorg.cloudflareaccess.com/cdn-cgi/access/login")
+			w.WriteHeader(http.StatusFound)
+		})
+
+		mw, err := New(context.Background(), origin, &Config{
+			OublietteMode:    modeAPIClosed,
+			AuthorizedTokens: []string{"valid-token"},
+		}, "oubliette")
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		for i := 0; i < 3; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+			req.Host = "api.internal.example.com"
+			req.Header.Set("Authorization", "Bearer valid-token")
+			mw.ServeHTTP(httptest.NewRecorder(), req)
+		}
+
+		logs := buf.String()
+		if strings.Count(logs, "oubliette_incomplete_cf_access_pair") != 1 {
+			t.Fatalf("expected 1 deduplicated incomplete pair warning, got %q", logs)
+		}
+		if strings.Count(logs, "oubliette_origin_access_rejected") != 1 {
+			t.Fatalf("expected 1 deduplicated origin 302 warning, got %q", logs)
+		}
+	})
+}
+
+func TestV150EdgeLocalDecoyAndRateLimiter(t *testing.T) {
+	clearKeyEnvs(t)
+
+	sandboxCalled := false
+	sandbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sandboxCalled = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sandbox.Close()
+
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("origin must not be called")
+	})
+
+	mw, err := New(context.Background(), origin, &Config{
+		OublietteMode:    modeAPIClosed,
+		AuthorizedTokens: []string{"valid-token"},
+		SandboxURL:       sandbox.URL,
+		EdgeMaxShuntRPS:  2,
+	}, "oubliette")
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if mw.(*OublietteShunt).decoyExecution != decoyExecEdgeLocal {
+		t.Fatalf("expected default DecoyExecution=edge-local, got %q", mw.(*OublietteShunt).decoyExecution)
+	}
+
+	// First 2 requests succeed at edge-local in O(1) without touching SANDBOX_URL
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		mw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/export/records", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK edge-local decoy on req %d, got %d", i+1, rec.Code)
+		}
+		bodyStr := rec.Body.String()
+		for _, forbidden := range []string{"4423", "mersenne", "rgp_data_matrix", "pqc_4096", "depth=infinite"} {
+			if strings.Contains(bodyStr, forbidden) {
+				t.Fatalf("decoy body must not contain %q", forbidden)
+			}
+		}
+		assertValidPolymorphicDecoyJSON(t, rec.Body.Bytes(), mw.(*OublietteShunt).cursorSecret)
+	}
+	if sandboxCalled {
+		t.Fatalf("edge-local mode must not call SANDBOX_URL synchronously for decoys")
+	}
+
+	// 3rd immediate request hits EdgeMaxShuntRPS=2 token bucket -> 429
+	recLimited := httptest.NewRecorder()
+	mw.ServeHTTP(recLimited, httptest.NewRequest(http.MethodGet, "/api/v1/export/records", nil))
+	if recLimited.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests when EdgeMaxShuntRPS exceeded, got %d", recLimited.Code)
+	}
+	if recLimited.Header().Get("Retry-After") != "1" {
+		t.Fatalf("expected Retry-After: 1, got %q", recLimited.Header().Get("Retry-After"))
+	}
+}
+
+func TestV150PIIScrubberAndSignedAsyncTelemetry(t *testing.T) {
+	clearKeyEnvs(t)
+
+	type capturedIngest struct {
+		TenantID  string
+		Timestamp string
+		Nonce     string
+		Signature string
+		Body      []byte
+	}
+	ingestCh := make(chan capturedIngest, 1)
+
+	sandbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/ingest/events" && r.Method == http.MethodPost {
+			var b bytes.Buffer
+			_, _ = b.ReadFrom(r.Body)
+			select {
+			case ingestCh <- capturedIngest{
+				TenantID:  r.Header.Get("X-SiSu-Tenant-Id"),
+				Timestamp: r.Header.Get("X-SiSu-Timestamp"),
+				Nonce:     r.Header.Get("X-SiSu-Nonce"),
+				Signature: r.Header.Get("X-SiSu-Signature"),
+				Body:      b.Bytes(),
+			}:
+			default:
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sandbox.Close()
+
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	ingestSecret := "super-secret-ingest-hmac-key"
+	mw, err := New(context.Background(), origin, &Config{
+		OublietteMode:    modeAPIClosed,
+		AuthorizedTokens: []string{"valid-token"},
+		TenantID:         "tenant-telemetry-01",
+		IngestSecret:     ingestSecret,
+		SandboxURL:       sandbox.URL,
+	}, "oubliette")
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/export/records?token=supersecretvalue&z=1&a=2", strings.NewReader(`{"pii":"secret-body-data"}`))
+	req.Header.Set("Cookie", "session=secret-cookie")
+	req.Header.Set("Authorization", "Bearer bad-secret-token")
+	req.Header.Set("Proxy-Authorization", "Basic c2VjcmV0")
+	req.Header.Set("CF-Access-Client-Id", "secret-cf-id")
+	req.Header.Set("CF-Access-Client-Secret", "secret-cf-sec")
+	req.Header.Set("CF-Connecting-IP", "203.0.113.99")
+	mw.ServeHTTP(httptest.NewRecorder(), req)
+
+	var got capturedIngest
+	select {
+	case got = <-ingestCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for async telemetry POST /api/v1/ingest/events")
+	}
+
+	if got.TenantID != "tenant-telemetry-01" {
+		t.Fatalf("expected X-SiSu-Tenant-Id=tenant-telemetry-01, got %q", got.TenantID)
+	}
+	if got.Timestamp == "" || got.Nonce == "" || got.Signature == "" {
+		t.Fatalf("expected non-empty timestamp/nonce/signature headers, got ts=%q nonce=%q sig=%q", got.Timestamp, got.Nonce, got.Signature)
+	}
+	expectedSig := signTelemetryPayload(ingestSecret, got.Timestamp, got.Nonce, got.Body)
+	if got.Signature != expectedSig {
+		t.Fatalf("telemetry HMAC signature mismatch: got %q, want %q", got.Signature, expectedSig)
+	}
+
+	bodyStr := string(got.Body)
+	for _, sensitive := range []string{"supersecretvalue", "secret-cookie", "bad-secret-token", "c2VjcmV0", "secret-cf-id", "secret-cf-sec", "secret-body-data", "203.0.113.99"} {
+		if strings.Contains(bodyStr, sensitive) {
+			t.Fatalf("telemetry payload leaked sensitive PII/secret %q: %s", sensitive, bodyStr)
+		}
+	}
+
+	var parsed telemetryEvent
+	if err := json.Unmarshal(got.Body, &parsed); err != nil {
+		t.Fatalf("failed to unmarshal telemetry event: %v", err)
+	}
+	wantQueryKeys := []string{"a", "token", "z"}
+	if !reflect.DeepEqual(parsed.QueryKeys, wantQueryKeys) {
+		t.Fatalf("expected sorted query_keys=%v, got %v", wantQueryKeys, parsed.QueryKeys)
+	}
+	if len(parsed.ClientIPHash) != 16 {
+		t.Fatalf("expected 16-hex daily-salted client_ip_hash, got %q", parsed.ClientIPHash)
+	}
 }

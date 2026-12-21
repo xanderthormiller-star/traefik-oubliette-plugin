@@ -2,8 +2,11 @@ displayName: SiSu Oubliette Edge Shunt
 type: middleware
 import: github.com/xanderthormiller-star/traefik-oubliette-plugin
 basePkg: traefik_oubliette_plugin
-summary: SiSu Oubliette Layer-0 / Layer-1 defensive shunt middleware with constant-time SHA-256 multi-token auth, legitimate-user 401 refresh handling, opaque HMAC cursor pagination, and polymorphic route-shaped decoy fallback.
+summary: SiSu Oubliette v1.5.0 Traefik v3 edge shunt middleware with shadow-log-only, api-closed, and web-selective modes, constant-time SHA-256 auth, Architecture 1 Cloudflare Access isolation, O(1) edge-local polymorphic decoys with token-bucket rate limiting, and PII-scrubbed HMAC-signed async telemetry.
 testData:
+  oublietteMode: api-closed
+  decoyExecution: edge-local
+  edgeMaxShuntRPS: 100
   authorizedTokens:
     - test-bearer-token
     - test-bearer-token-rotated
@@ -13,6 +16,9 @@ testData:
     - /.well-known
     - /auth/refresh
     - /login
+  protectedPathPrefixes:
+    - /api/
+  shuntHTMLNavigation: false
   lurePaths:
     - /api/v1/export/records
     - /api/v1/internal/keys
